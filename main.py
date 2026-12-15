@@ -1,0 +1,161 @@
+import argparse
+from datetime import datetime
+from urllib.parse import urlparse
+
+from playwright.sync_api import (
+    Error as PlaywrightError,
+    TimeoutError as PlaywrightTimeoutError,
+)
+
+from src.browser import create_browser
+from src.config import SCREENSHOTS_DIR
+from utils.logger import setup_logger
+
+
+logger = setup_logger()
+
+
+def validate_url(url: str) -> str:
+    """Validate and normalize a homepage URL."""
+
+    url = url.strip()
+
+    if not url:
+        raise argparse.ArgumentTypeError(
+            "Please provide a homepage URL."
+        )
+
+    if "://" not in url:
+        url = f"https://{url}"
+
+    try:
+        parsed_url = urlparse(url)
+
+        if (
+            parsed_url.scheme not in ("http", "https")
+            or not parsed_url.hostname
+            or any(char.isspace() for char in url)
+            or parsed_url.username is not None
+            or parsed_url.password is not None
+        ):
+            raise ValueError
+
+        # Validate the port if one was provided.
+        _ = parsed_url.port
+
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            "Please provide a valid HTTP or HTTPS URL."
+        ) from exc
+
+    return url
+
+
+def parse_arguments() -> argparse.Namespace:
+    """Read command-line arguments."""
+
+    parser = argparse.ArgumentParser(
+        description="Automated dealership inquiry tool"
+    )
+
+    parser.add_argument(
+        "url",
+        type=validate_url,
+        help="Dealership homepage URL",
+    )
+
+    parser.add_argument(
+        "--headless",
+        action="store_true",
+        help="Run without displaying the browser",
+    )
+
+    return parser.parse_args()
+
+
+def run(url: str, headless: bool = False) -> int:
+    """Execute the initial browser navigation workflow."""
+
+    logger.info("Starting dealership automation")
+    logger.info("Target URL: %s", url)
+
+    try:
+        with create_browser(headless=headless) as page:
+
+            logger.info("Browser launched successfully")
+
+            response = page.goto(
+                url,
+                wait_until="domcontentloaded",
+            )
+
+            if response is None:
+                logger.error("No HTTP response received")
+                return 1
+
+            logger.info("HTTP status: %s", response.status)
+
+            if not response.ok:
+                logger.error(
+                    "Homepage returned an unsuccessful HTTP status"
+                )
+                return 1
+
+            logger.info("Homepage loaded successfully")
+            logger.info("Page title: %s", page.title())
+            logger.info("Final URL: %s", page.url)
+
+            SCREENSHOTS_DIR.mkdir(
+                parents=True,
+                exist_ok=True,
+            )
+
+            timestamp = datetime.now().strftime(
+                "%Y%m%d_%H%M%S"
+            )
+
+            screenshot_path = (
+                SCREENSHOTS_DIR / f"homepage_{timestamp}.png"
+            )
+
+            page.screenshot(
+                path=str(screenshot_path),
+                full_page=True,
+            )
+
+            logger.info(
+                "Screenshot saved: %s",
+                screenshot_path,
+            )
+
+            logger.info("Homepage navigation completed")
+
+            return 0
+
+    except PlaywrightTimeoutError:
+        logger.error("Navigation or browser action timed out")
+        return 1
+
+    except PlaywrightError as exc:
+        logger.error("Browser error: %s", exc)
+        return 1
+
+    except Exception:
+        logger.exception("Unexpected error occurred")
+        return 1
+
+    finally:
+        logger.info("Automation finished")
+
+
+def main() -> int:
+    args = parse_arguments()
+
+    return run(
+        url=args.url,
+        headless=args.headless,
+    )
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
