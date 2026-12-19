@@ -9,7 +9,14 @@ from playwright.sync_api import (
 
 from src.browser import create_browser
 from src.config import SCREENSHOTS_DIR
+from src.homepage import analyze_homepage
 from utils.logger import setup_logger
+
+from src.inventory import (
+    rank_inventory_links,
+    display_inventory_candidates,
+    navigate_to_inventory,
+)
 
 
 logger = setup_logger()
@@ -105,6 +112,19 @@ def run(url: str, headless: bool = False) -> int:
             logger.info("Page title: %s", page.title())
             logger.info("Final URL: %s", page.url)
 
+            # Phase 2: Homepage analysis
+            links = analyze_homepage(page)
+
+            logger.info(
+                "Homepage analysis returned %d unique links",
+                len(links),
+            )
+
+            # Phase 3: Inventory discovery
+            candidates = rank_inventory_links(links)
+
+            display_inventory_candidates(candidates)
+
             SCREENSHOTS_DIR.mkdir(
                 parents=True,
                 exist_ok=True,
@@ -127,11 +147,27 @@ def run(url: str, headless: bool = False) -> int:
                 "Screenshot saved: %s",
                 screenshot_path,
             )
-
             logger.info("Homepage navigation completed")
+
+            # Phase 3.2: Inventory navigation
+            inventory_found = navigate_to_inventory(
+                page,
+                candidates,
+            )
+
+            if not inventory_found:
+                logger.error(
+                    "Unable to locate verified new inventory"
+                )
+                return 1
+
+            logger.info(
+                "Inventory navigation completed successfully"
+            )
 
             return 0
 
+            
     except PlaywrightTimeoutError:
         logger.error("Navigation or browser action timed out")
         return 1
