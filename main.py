@@ -18,6 +18,15 @@ from src.inventory import (
     navigate_to_inventory,
 )
 
+from src.vehicle import (
+    discover_vehicle_cards,
+    display_vehicle_diagnostics,
+    inspect_cookie_controls,
+)
+
+from src.vehicle_navigation import navigate_to_vehicle
+
+from src.forms import discover_inquiry_form
 
 logger = setup_logger()
 
@@ -163,6 +172,79 @@ def run(url: str, headless: bool = False) -> int:
 
             logger.info(
                 "Inventory navigation completed successfully"
+            )
+
+            # Phase 4.1: Individual vehicle discovery
+            vehicles = discover_vehicle_cards(page)
+
+            display_vehicle_diagnostics(vehicles)
+
+            # Inspect remaining cookie popup controls.
+            inspect_cookie_controls(page)
+
+            if not vehicles:
+                logger.error(
+                    "Unable to discover individual vehicles"
+                )
+                return 1
+
+            logger.info(
+                "Vehicle discovery completed successfully"
+            )
+
+            # Phase 4.2: Automatic vehicle navigation
+            vehicle_result = navigate_to_vehicle(
+                page,
+                vehicles,
+            )
+
+            if vehicle_result is None:
+                logger.error(
+                    "Unable to open a verified vehicle details page"
+                )
+                return 1
+
+            vehicle_page, selected_vehicle = vehicle_result
+
+            logger.info(
+                "Selected vehicle VIN: %s",
+                selected_vehicle["vin"],
+            )
+
+            logger.info(
+                "Vehicle details URL: %s",
+                vehicle_page.url,
+            )
+
+            logger.info(
+                "Vehicle navigation completed successfully"
+            )
+
+            # Phase 5: Inquiry form discovery
+            inquiry_result = discover_inquiry_form(
+                vehicle_page
+            )
+
+            if inquiry_result is None:
+                logger.error(
+                    "Unable to discover inquiry form"
+                )
+                return 1
+
+            inquiry_page, inquiry_form = inquiry_result
+
+            logger.info(
+                "Inquiry form fields discovered: %d",
+                len(inquiry_form["fields"]),
+            )
+
+            logger.info(
+                "Inquiry form discovery completed successfully"
+            )
+
+            logger.info(
+                "Inspection mode: No customer information "
+                "entered or submitted"
             )
 
             return 0

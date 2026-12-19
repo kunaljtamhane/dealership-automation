@@ -1,10 +1,18 @@
 import logging
 import re
 
+from datetime import datetime
+
 from urllib.parse import (
     urlparse,
     parse_qs,
     unquote,
+)
+
+from playwright.sync_api import (
+    Page,
+    Error as PlaywrightError,
+    TimeoutError as PlaywrightTimeoutError,
 )
 
 from src.config import (
@@ -16,17 +24,11 @@ from src.config import (
     SCREENSHOTS_DIR,
 )
 
-from datetime import datetime
-
-from playwright.sync_api import (
-    Page,
-    Error as PlaywrightError,
-    TimeoutError as PlaywrightTimeoutError,
-)
-
 from src.homepage import dismiss_popups
 
+
 logger = logging.getLogger("dealership_automation")
+
 
 def normalize_text(value: str) -> str:
     """Normalize text for consistent keyword matching."""
@@ -36,6 +38,7 @@ def normalize_text(value: str) -> str:
     value = re.sub(r"[-_/]+", " ", value)
 
     return " ".join(value.split())
+
 
 def score_inventory_link(link: dict) -> tuple[int, list[str]]:
     """Calculate inventory relevance and explain the score."""
@@ -185,7 +188,7 @@ def score_inventory_link(link: dict) -> tuple[int, list[str]]:
         score -= 20
         reasons.append("Filtered inventory -20")
 
-    # Require some evidence of new vehicles.
+    # Require evidence of new vehicles.
     has_new_signal = (
         re.search(r"\bnew\b", combined)
         or "new" in conditions
@@ -195,6 +198,7 @@ def score_inventory_link(link: dict) -> tuple[int, list[str]]:
         return 0, ["No new vehicle signal"]
 
     return score, reasons
+
 
 def rank_inventory_links(links: list[dict]) -> list[dict]:
     """Score and rank potential new inventory links."""
@@ -229,6 +233,7 @@ def rank_inventory_links(links: list[dict]) -> list[dict]:
     )
 
     return candidates[:MAX_INVENTORY_CANDIDATES]
+
 
 def display_inventory_candidates(
     candidates: list[dict],
@@ -275,7 +280,7 @@ def display_inventory_candidates(
     logger.info("=" * 65)
 
 def inspect_inventory(page: Page) -> dict:
-    """Collect visible evidence of vehicle inventory."""
+    """Collect visible evidence of individual vehicle inventory."""
 
     return page.evaluate(
         r"""
@@ -298,6 +303,7 @@ def inspect_inventory(page: Page) -> dict:
 
             const text = root.innerText || "";
 
+            // Detect vehicle card containers.
             const cardSelectors = [
                 '[data-vin]',
                 '[data-vehicle-id]',
@@ -315,7 +321,7 @@ def inspect_inventory(page: Page) -> dict:
                 root.querySelectorAll(cardSelectors.join(","))
             ).filter(visible);
 
-            // Avoid counting nested matching elements twice.
+            // Avoid counting nested cards twice.
             const outerCards = cards.filter(
                 card => !cards.some(
                     other =>
@@ -324,6 +330,7 @@ def inspect_inventory(page: Page) -> dict:
                 )
             );
 
+            // Detect potential vehicle detail links.
             const detailLinks = Array.from(
                 root.querySelectorAll("a[href]")
             ).filter(link => {
@@ -332,16 +339,28 @@ def inspect_inventory(page: Page) -> dict:
                 }
 
                 const href = link.href;
+
                 const label = (
                     link.innerText ||
                     link.getAttribute("aria-label") ||
                     ""
                 ).trim();
 
+                if (!/^https?:\/\//i.test(href)) {
+                    return false;
+                }
+
+                if (
+                    href.split("#")[0] ===
+                    window.location.href.split("#")[0]
+                ) {
+                    return false;
+                }
+
                 return (
                     /\/vehicle-details\/|\/vehicledetails\/|\/vdp\/|\/inventory\/new-|\/new\/[^/]+\/.+\.htm/i.test(href) ||
-                    /[A-HJ-NPR-Z0-9]{17}\b/i.test(href) ||
-                    /^(view details|vehicle details|view vehicle|see details)$/i.test(label)
+                    /\b[A-HJ-NPR-Z0-9]{17}\b/i.test(href) ||
+                    /^(view details|vehicle details|view vehicle|see details|view this vehicle)$/i.test(label)
                 );
             });
 
@@ -349,29 +368,82 @@ def inspect_inventory(page: Page) -> dict:
                 detailLinks.map(link => link.href)
             );
 
+            // Detect VINs in visible text.
             const vinMatches = text.match(
                 /\b[A-HJ-NPR-Z0-9]{17}\b/g
             ) || [];
 
-            const validVins = vinMatches.filter(
-                vin => /[A-Z]/.test(vin) && /\d/.test(vin)
+            // Detect VINs stored in vehicle attributes.
+            const attributeVins = Array.from(
+                root.querySelectorAll("[data-vin]")
+            )
+                .filter(visible)
+                .map(element =>
+                    (element.getAttribute("data-vin") || "")
+                    .trim()
+                    .toUpperCase()
+                );
+
+            const validVins = [
+                ...vinMatches,
+                ...attributeVins
+            ].filter(
+                vin =>
+                    /^[A-HJ-NPR-Z0-9]{17}$/.test(vin) &&
+                    /[A-Z]/.test(vin) &&
+                    /\d/.test(vin)
             );
 
+            // Detect vehicle prices.
             const prices = text.match(
                 /\$\s?\d{1,3}(?:,\d{3})+/g
             ) || [];
 
+            // Detect vehicle model years.
             const vehicleYears = text.match(
                 /\b20[2-3]\d\b/g
             ) || [];
 
+            // Detect empty inventory messages.
             const emptyInventory =
-                /no vehicles found|no matching vehicles|no vehicles available|0 vehicles found|no results found/i.test(
-                    text.replace(/\b[1-9]\d+ vehicles found/gi, "")
+                /\b(?:no vehicles found|no matching vehicles|no vehicles available|0 vehicles found|no results found)\b/i.test(
+                    text
                 );
 
+            // Detect new vehicle inventory text.
             const newVehicleSignal =
-                /\bnew\s+(cars?|vehicles?|inventory|trucks?|suvs?|20\d{2})\b/i.test(text);
+                /\bnew\s+(cars?|vehicles?|inventory|trucks?|suvs?|20\d{2})\b/i.test(
+                    text
+                );
+
+            // Extract visible page headings.
+            const headings = Array.from(
+                root.querySelectorAll(
+                    "h1, h2, [role='heading']"
+                )
+            )
+                .filter(visible)
+                .map(element => element.innerText.trim())
+                .join(" ");
+
+            // Detect intermediate model selection pages.
+            const modelSelectionPage =
+                /available new models|explore our models|select a model|choose a model|browse models|shop by model/i.test(
+                    headings
+                );
+
+            // Detect individual vehicle stock numbers.
+            const stockNumbers = Array.from(
+                text.matchAll(
+                    /\bstock\s*(?:number|no\.?|#|:)\s*[:#]?\s*([A-Z0-9-]{4,})/gi
+                ),
+                match => match[1].toUpperCase()
+            ).filter(value => /\d/.test(value));
+
+            // Detect mileage information.
+            const mileageMatches = text.match(
+                /\b\d+(?:,\d{3})*\s*(?:miles|mi)\b/gi
+            ) || [];
 
             return {
                 vehicle_cards: outerCards.length,
@@ -380,15 +452,21 @@ def inspect_inventory(page: Page) -> dict:
                 prices: prices.length,
                 vehicle_years: vehicleYears.length,
                 empty_inventory: emptyInventory,
-                new_vehicle_signal: newVehicleSignal
+                new_vehicle_signal: newVehicleSignal,
+                model_selection_page: modelSelectionPage,
+                stock_numbers: new Set(stockNumbers).size,
+                mileage_matches: mileageMatches.length,
+                headings: headings.slice(0, 300)
             };
         }
         """
     )
 
-def is_valid_inventory(evidence: dict) -> bool:
-    """Determine whether sufficient listing evidence exists."""
 
+def is_valid_inventory(evidence: dict) -> bool:
+    """Verify the presence of individual vehicle listings."""
+
+    # Reject empty inventory pages.
     if evidence["empty_inventory"]:
         return False
 
@@ -397,40 +475,62 @@ def is_valid_inventory(evidence: dict) -> bool:
     vins = evidence["vins"]
     prices = evidence["prices"]
     years = evidence["vehicle_years"]
+    stocks = evidence["stock_numbers"]
 
-    # Multiple vehicle cards with supporting evidence.
-    if cards >= 2 and (
-        links >= 1 or prices >= 2 or vins >= 1
+    # Reject model selection pages without individual
+    # vehicle identification evidence.
+    if (
+        evidence["model_selection_page"]
+        and vins == 0
+        and stocks == 0
+    ):
+        return False
+
+    # Multiple distinct VINs.
+    if vins >= 2:
+        return True
+
+    # Multiple stock numbers with supporting evidence.
+    if stocks >= 2 and (
+        cards >= 1 or prices >= 1
     ):
         return True
 
-    # Multiple vehicle detail destinations.
+    # Multiple vehicle detail links.
     if links >= 2 and (
-        years >= 2 or prices >= 2 or vins >= 1
+        prices >= 2 or years >= 2 or cards >= 2
     ):
         return True
 
-    # Multiple distinct vehicle identification numbers.
-    if vins >= 2 and (
-        prices >= 2 or links >= 1
-    ):
-        return True
-
-    # Support inventory containing only one vehicle.
+    # Support inventory containing a single
+    # identifiable vehicle.
     if (
         cards >= 1
-        and links >= 1
-        and (prices >= 1 or vins >= 1)
+        and (vins >= 1 or stocks >= 1)
+        and (prices >= 1 or links >= 1)
+    ):
+        return True
+
+    # Single vehicle detail link with supporting evidence.
+    if (
+        links >= 1
+        and cards >= 1
+        and years >= 1
+        and prices >= 1
     ):
         return True
 
     return False
+
+
 def wait_for_inventory(page: Page) -> dict:
     """Wait for dynamically rendered vehicle listings."""
 
     from time import monotonic
 
-    deadline = monotonic() + (
+    start_time = monotonic()
+
+    deadline = start_time + (
         INVENTORY_LOAD_TIMEOUT / 1000
     )
 
@@ -438,7 +538,31 @@ def wait_for_inventory(page: Page) -> dict:
 
     while monotonic() < deadline:
 
+        # Stop waiting once individual listings are detected.
         if is_valid_inventory(evidence):
+            return evidence
+
+        elapsed = monotonic() - start_time
+
+        # Allow time for dynamic content to render
+        # before identifying model selection pages.
+        if (
+            evidence["model_selection_page"]
+            and elapsed >= 5
+        ):
+            logger.info(
+                "Model selection page detected"
+            )
+            return evidence
+
+        # Avoid unnecessary waiting on empty inventory.
+        if (
+            evidence["empty_inventory"]
+            and elapsed >= 5
+        ):
+            logger.info(
+                "Empty inventory page detected"
+            )
             return evidence
 
         page.wait_for_timeout(500)
@@ -447,6 +571,7 @@ def wait_for_inventory(page: Page) -> dict:
 
     return evidence
 
+
 def navigate_to_inventory(
     page: Page,
     candidates: list[dict],
@@ -454,7 +579,9 @@ def navigate_to_inventory(
     """Open ranked inventory candidates until one is verified."""
 
     if not candidates:
-        logger.error("No inventory candidates available")
+        logger.error(
+            "No inventory candidates available"
+        )
         return False
 
     logger.info("=" * 65)
@@ -466,20 +593,33 @@ def navigate_to_inventory(
         exist_ok=True,
     )
 
+    attempts = candidates[:MAX_INVENTORY_ATTEMPTS]
+
     for index, candidate in enumerate(
-        candidates[:MAX_INVENTORY_ATTEMPTS],
+        attempts,
         start=1,
     ):
 
         url = candidate["href"]
 
+        logger.info("-" * 65)
+
         logger.info(
-            "Inventory attempt %d | Score: %d",
+            "Inventory attempt %d of %d | Score: %d",
             index,
+            len(attempts),
             candidate["score"],
         )
 
-        logger.info("Opening inventory URL: %s", url)
+        logger.info(
+            "Candidate name: %s",
+            candidate.get("text") or "[No text]",
+        )
+
+        logger.info(
+            "Opening inventory URL: %s",
+            url,
+        )
 
         try:
             response = page.goto(
@@ -510,6 +650,7 @@ def navigate_to_inventory(
                 page.url,
             )
 
+            # Handle initial popups.
             dismiss_popups(page)
 
             logger.info(
@@ -517,6 +658,26 @@ def navigate_to_inventory(
             )
 
             evidence = wait_for_inventory(page)
+
+            # Check for delayed cookie notices and popups.
+            dismiss_popups(page)
+
+            # Refresh evidence after popup handling.
+            evidence = inspect_inventory(page)
+
+            logger.info("-" * 65)
+            logger.info("INVENTORY PAGE ANALYSIS")
+            logger.info("-" * 65)
+
+            logger.info(
+                "Page headings: %s",
+                evidence["headings"] or "[No headings]",
+            )
+
+            logger.info(
+                "Model selection page: %s",
+                evidence["model_selection_page"],
+            )
 
             logger.info(
                 "Vehicle cards detected: %d",
@@ -531,6 +692,16 @@ def navigate_to_inventory(
             logger.info(
                 "Distinct VINs detected: %d",
                 evidence["vins"],
+            )
+
+            logger.info(
+                "Stock numbers detected: %d",
+                evidence["stock_numbers"],
+            )
+
+            logger.info(
+                "Mileage patterns detected: %d",
+                evidence["mileage_matches"],
             )
 
             logger.info(
@@ -553,6 +724,7 @@ def navigate_to_inventory(
                 evidence["empty_inventory"],
             )
 
+            # Capture a screenshot of every candidate.
             timestamp = datetime.now().strftime(
                 "%Y%m%d_%H%M%S"
             )
@@ -580,6 +752,7 @@ def navigate_to_inventory(
                     exc,
                 )
 
+            # Check the final destination URL.
             parsed = urlparse(page.url)
 
             final_path = normalize_text(parsed.path)
@@ -590,48 +763,109 @@ def navigate_to_inventory(
                 "type",
                 "condition",
                 "vehiclecondition",
+                "vehicletype",
                 "inventorytype",
+                "status",
             }
 
             conditions = {
-                value
+                normalize_text(value)
                 for key, values in query.items()
                 if key in condition_keys
                 for value in values
             }
 
-            used_destination = (
+            # Reject used and certified inventory.
+            used_destination = bool(
                 re.search(
                     r"\b(used|preowned|pre owned|cpo)\b",
                     final_path,
                 )
                 or conditions.intersection(
-                    {"used", "preowned", "cpo", "certified"}
+                    {
+                        "used",
+                        "preowned",
+                        "pre owned",
+                        "cpo",
+                        "certified",
+                    }
                 )
             )
 
-            new_destination = (
+            # Determine whether the destination
+            # represents new vehicle inventory.
+            new_destination = bool(
                 evidence["new_vehicle_signal"]
                 or re.search(r"\bnew\b", final_path)
                 or "new" in conditions
             )
 
+            # Reject model selection pages without
+            # identifiable individual vehicles.
+            if (
+                evidence["model_selection_page"]
+                and evidence["vins"] == 0
+                and evidence["stock_numbers"] == 0
+            ):
+                logger.warning(
+                    "Intermediate model selection page detected"
+                )
+
+                logger.info(
+                    "Trying next inventory candidate"
+                )
+
+                continue
+
+            # Reject empty inventory.
+            if evidence["empty_inventory"]:
+                logger.warning(
+                    "No available vehicles found"
+                )
+
+                continue
+
+            # Reject used inventory destinations.
+            if used_destination:
+                logger.warning(
+                    "Used inventory destination detected"
+                )
+
+                continue
+
+            # Verify individual new vehicle listings.
             if (
                 is_valid_inventory(evidence)
                 and new_destination
-                and not used_destination
             ):
                 logger.info("=" * 65)
-                logger.info("NEW INVENTORY LISTINGS DETECTED")
-                logger.info("Selected URL: %s", page.url)
+                logger.info(
+                    "NEW INVENTORY LISTINGS DETECTED"
+                )
+
+                logger.info(
+                    "Successful candidate: %d",
+                    index,
+                )
+
+                logger.info(
+                    "Selected URL: %s",
+                    page.url,
+                )
+
                 logger.info("=" * 65)
 
                 return True
 
             logger.warning(
-                "Insufficient evidence of new inventory. "
-                "Trying next candidate."
+                "Insufficient evidence of individual "
+                "new vehicle listings"
             )
+
+            if index < len(attempts):
+                logger.info(
+                    "Trying next inventory candidate"
+                )
 
         except PlaywrightTimeoutError:
             logger.warning(
