@@ -25,6 +25,7 @@ from src.vehicle import (
 )
 
 from src.vehicle_navigation import navigate_to_vehicle
+from src.detail_discovery import discover_from_detail_links
 
 from src.forms import discover_inquiry_form
 
@@ -264,28 +265,20 @@ def run(
             )
 
             # Phase 4.1: Individual vehicle discovery
+            inventory_url = page.url
             vehicles = discover_vehicle_cards(page)
 
-            display_vehicle_diagnostics(vehicles)
-
-            # Inspect remaining cookie popup controls.
             inspect_cookie_controls(page)
 
-            if not vehicles:
-                logger.error(
-                    "Unable to discover individual vehicles"
-                )
-                return 1
-
-            logger.info(
-                "Vehicle discovery completed successfully"
-            )
-
-            # Phase 4.2: Automatic vehicle navigation
-            vehicle_result = navigate_to_vehicle(
-                page,
-                vehicles,
-            )
+            if vehicles:
+                display_vehicle_diagnostics(vehicles)
+                vehicle_result = navigate_to_vehicle(page, vehicles)
+            else:
+                # Only after inventory has been verified as new.
+                vehicle_result = discover_from_detail_links(page)
+                if vehicle_result is None:
+                    logger.error("Unable to discover individual vehicles")
+                    return 1
 
             if vehicle_result is None:
                 logger.error(
@@ -311,7 +304,7 @@ def run(
 
             # Phase 5: Inquiry form discovery
             inquiry_result = discover_inquiry_form(
-                vehicle_page
+                vehicle_page, inventory_url=inventory_url, vehicle=selected_vehicle
             )
 
             if inquiry_result is None:

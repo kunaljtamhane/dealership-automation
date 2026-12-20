@@ -1,6 +1,7 @@
 import logging
 import re
 
+from urllib.parse import parse_qs, urlencode, urlsplit
 from datetime import datetime
 from time import monotonic
 
@@ -8,6 +9,7 @@ from playwright.sync_api import (
     Page,
     Locator,
     Error as PlaywrightError,
+    TimeoutError as PlaywrightTimeoutError,
 )
 
 from src.config import (
@@ -17,6 +19,7 @@ from src.config import (
 )
 
 from src.vehicle_navigation import dismiss_cookie_notice
+from src.vehicle_availability import classify_vehicle_availability, UNAVAILABLE
 from src.inquiry_patterns import (
     BRANDED_PRICE,
     INQUIRY_PATTERNS,
@@ -360,8 +363,149 @@ def inspect_form_fields(page: Page) -> list[dict]:
     return discovered_forms
 
 
+def _reward_form(form: dict) -> bool:
+    return any(
+        re.fullmatch(r"(?:get|claim|redeem)\s+(?:(?:my|your|the)\s+)?reward(?:\s+card)?[! ]*",
+                     button.get("text", "").strip(), re.I)
+        for button in form.get("buttons", [])
+    )
+
+
+def _dismiss_reward(page: Page, forms: list[dict]) -> None:
+    """Only dismiss a positively identified promotion with an explicit close button."""
+    for form in forms:
+        if not _reward_form(form):
+            continue
+        logger.info("Ignoring promotional reward form")
+        index = form["frame_index"]
+        frames = page.frames
+        if not index or index >= len(frames) or frames[index].url != form["frame_url"]:
+            continue
+        frame = frames[index]
+        try:
+            close = frame.locator(
+                'button:visible, [role="button"]:visible'
+            ).filter(has_not=frame.locator("input,select,textarea"))
+            for button in close.all():
+                name = button.evaluate("""el => [
+                    el.getAttribute('aria-label'), el.title, el.innerText
+                ].find(s => s && s.trim()) || ''""", timeout=800)
+                if not re.fullmatch(r"(?:close|dismiss)(?: (?:offer|modal|popup|dialog|window))?|×|x",
+                                    name.strip(), re.I):
+                    continue
+                if _blocked_reason(button) or button.evaluate(
+                    "el => !!el.closest('a, [role=link]')", timeout=800
+                ):
+                    continue
+                button.click(timeout=1800)
+                logger.info("Closed promotional frame using its close control")
+                return
+        except PlaywrightError:
+            logger.info("Promotional close control unavailable")
+
+
+def _availability_url(detail_url: str, href: str) -> str | None:
+    """Accept only the dealer's availability dialog for this exact vehicle."""
+    detail = urlsplit(detail_url)
+    match = re.search(r"-([a-f0-9]{32})\.html?$", detail.path, re.I)
+    if not match or detail.scheme != "https" or detail.username is not None:
+        return None
+    if not href.startswith("/check-availability.htm?"):
+        return None
+    target = urlsplit(href)
+    expected = {"itemId": [match[1]], "vehicleId": [match[1]]}
+    if target.fragment or parse_qs(target.query, keep_blank_values=True) != expected:
+        return None
+    return f"https://{detail.netloc}{target.path}?{urlencode(expected, doseq=True)}"
+
+
+def _blocked_availability_dialog(page: Page, control: Locator, forms: list[dict]):
+    """Follow the button's own read-only dialog link if a known reward iframe covers it."""
+    if _blocked_reason(control):
+        return None
+    href = control.evaluate(
+        """el => {
+            if (!el.matches('button[type="button"][target="dialog"]') ||
+                el.innerText.trim().toLowerCase() !== 'check availability') return null;
+            return el.getAttribute('href');
+        }""", timeout=1000)
+    url = _availability_url(page.url, href or "")
+    if not url:
+        return None
+    for form in forms:
+        if not _reward_form(form) or not form["frame_index"]:
+            continue
+        frames = page.frames
+        if form["frame_index"] >= len(frames):
+            continue
+        frame = frames[form["frame_index"]]
+        if frame.url != form["frame_url"] or frame.parent_frame != page.main_frame:
+            continue
+        blocker = frame.frame_element()
+        try:
+            covered = control.evaluate(
+                """(el, iframe) => {
+                    const r = el.getBoundingClientRect();
+                    return document.elementFromPoint(r.x+r.width/2, r.y+r.height/2) === iframe;
+                }""", blocker, timeout=1000)
+        finally:
+            blocker.dispose()
+        if not covered:
+            continue
+        logger.info("Reward frame blocks Check Availability. Opening matching vehicle dialog")
+        tab = page.context.new_page()
+        try:
+            response = tab.goto(url, wait_until="domcontentloaded", timeout=FORM_LOAD_TIMEOUT)
+            if response and response.ok and tab.url == url:
+                result = wait_for_inquiry_form(tab)
+                save_form_screenshot(tab, "availability_dialog")
+                if result and result["frame_index"] == 0 and tab.url == url:
+                    display_form_diagnostics(result)
+                    return tab, result
+            logger.warning("No verified form at vehicle availability dialog")
+        except PlaywrightError:
+            tab.close()
+            raise
+        tab.close()
+        return None
+    return None
+
+
+def _click_options(control: Locator) -> dict:
+    """Use a visible point on a partially covered link, never a forced click."""
+    point = control.evaluate(
+        """el => {
+            function exposed() {
+                const box = el.getBoundingClientRect();
+                for (const x of [0.5, 0.2, 0.8, 0.08, 0.92]) {
+                    for (const y of [0.5, 0.25, 0.75]) {
+                        const dx = Math.floor(el.clientWidth*x);
+                        const dy = Math.floor(el.clientHeight*y);
+                        const hit = document.elementFromPoint(
+                            box.left + el.clientLeft + dx, box.top + el.clientTop + dy);
+                        if (hit && el.contains(hit) &&
+                            hit.closest('button,a,input,select,textarea,[role=button],[role=link]') === el)
+                            return {x: dx, y: dy};
+                    }
+                }
+                return null;
+            }
+            let point = exposed();
+            if (!point) {
+                el.scrollIntoView({block: 'center', behavior: 'instant'});
+                point = exposed();
+            }
+            return point;
+        }""", timeout=1500
+    )
+    return {"position": point} if point else {}
+
+
 def score_inquiry_form(form: dict) -> int:
     """Estimate whether a group of fields is an inquiry form."""
+
+    if _reward_form(form):
+        return 0
 
     score = 0
     signals = set()
@@ -629,8 +773,71 @@ def save_form_screenshot(
         )
 
 
+def _inventory_interest(page: Page, inventory_url: str, vin: str):
+    """Return only to a previously verified listing and its exact VIN."""
+    if not re.fullmatch(r"[A-HJ-NPR-Z0-9]{17}", vin):
+        return None
+    target = urlsplit(inventory_url)
+    if target.scheme != "https" or target.netloc != urlsplit(page.url).netloc:
+        return None
+    try:
+        response = page.goto(inventory_url, wait_until="domcontentloaded", timeout=20000)
+        if not response or not response.ok or page.url != inventory_url:
+            return None
+        dismiss_cookie_notice(page)
+        selector = f'[data-vehicle*="{vin}" i], [data-vin="{vin}" i]'
+        buttons = page.locator(selector).locator('div[role="button"]:visible, button[type="button"]:visible').filter(
+            has_text=re.compile(r"^\s*i['’]m\s+interested\s*$", re.I)
+        )
+        buttons.first.wait_for(state="visible", timeout=6500)
+        if buttons.count() != 1:
+            return None
+        control = buttons.first
+        check = r"""
+            (el, vin) => {
+                if (el.closest('a,form,footer,nav,[inert],[aria-disabled=true]') || el.hasAttribute('href')) return false;
+                if (!/^i['’]m\s+interested$/i.test(el.innerText.trim())) return false;
+                const label = (el.getAttribute('aria-label') || '').trim();
+                if (label && !/^i['’]m interested(?:\s*[-–—]\s*new 20\d\d .+)?$/i.test(label)) return false;
+                const card = el.closest('[data-vehicle],[data-vin]');
+                if (!card || /\b(?:used|pre[- ]?owned|cpo|sale pending|sold out)\b/i.test(card.innerText)) return false;
+                const ids = new Set(card.innerText.toUpperCase().match(/\b[A-HJ-NPR-Z0-9]{17}\b/g) || []);
+                const raw = card.getAttribute('data-vehicle');
+                if (raw) {
+                    try { ids.add(String(JSON.parse(raw).vin).toUpperCase()); }
+                    catch { return false; }
+                }
+                if (card.dataset.vin) ids.add(card.dataset.vin.trim().toUpperCase());
+                return ids.size === 1 && ids.has(vin);
+            }
+        """
+        if _blocked_reason(control) or not control.evaluate(check, vin):
+            return None
+        options = _click_options(control)
+        control.click(trial=True, timeout=FORM_CLICK_TIMEOUT, **options)
+        if any(score_inquiry_form(f) >= 55 for f in inspect_form_fields(page)):
+            return None
+        if page.url != inventory_url or _blocked_reason(control) or not control.evaluate(check, vin):
+            return None
+        card_text = control.evaluate("el => el.closest('[data-vehicle],[data-vin]').innerText")
+        if classify_vehicle_availability(card_text) == UNAVAILABLE:
+            return None
+        logger.info("Selected inquiry control: I'm Interested (inventory card)")
+        logger.info("Verified inventory card VIN: %s", vin)
+        control.click(timeout=FORM_CLICK_TIMEOUT, **options)
+        result = wait_for_inquiry_form(page)
+        save_form_screenshot(page, "inventory_card_inquiry")
+        if result and page.url == inventory_url:
+            display_form_diagnostics(result)
+            return page, result
+    except PlaywrightError as exc:
+        logger.warning("Inventory inquiry unavailable: %s", str(exc).splitlines()[0])
+    return None
+
+
 def discover_inquiry_form(
     page: Page,
+    *, inventory_url: str = "", vehicle: dict | None = None,
 ) -> tuple[Page, dict] | None:
     """Find an existing inquiry form or open an inquiry control."""
 
@@ -646,6 +853,9 @@ def discover_inquiry_form(
 
     # First check whether the form is already visible.
     existing_forms = inspect_form_fields(page)
+    if any(_reward_form(form) for form in existing_forms):
+        _dismiss_reward(page, existing_forms)
+        existing_forms = inspect_form_fields(page)
 
     for form in existing_forms:
         form["score"] = score_inquiry_form(form)
@@ -688,6 +898,15 @@ def discover_inquiry_form(
 
     if not candidates:
 
+        if vehicle and inventory_url and any(
+            re.fullmatch(r"i['’]m\s+interested", (item.get("text") or "").strip(), re.I)
+            for item in vehicle.get("interactive_elements", [])
+        ):
+            logger.info("No detail inquiry button. Checking verified inventory card")
+            result = _inventory_interest(page, inventory_url, vehicle["vin"])
+            if result:
+                return result
+
         logger.error(
             "No vehicle inquiry controls discovered"
         )
@@ -713,11 +932,16 @@ def discover_inquiry_form(
                 timeout=FORM_CLICK_TIMEOUT
             )
 
+            options = _click_options(control)
             # Wait until overlays no longer block the control.
-            control.click(
-                trial=True,
-                timeout=FORM_CLICK_TIMEOUT,
-            )
+            try:
+                control.click(trial=True, **options, timeout=FORM_CLICK_TIMEOUT)
+            except PlaywrightTimeoutError:
+                if page.url == original_url and label.casefold() == "check availability":
+                    dialog = _blocked_availability_dialog(page, control, inspect_form_fields(page))
+                    if dialog:
+                        return dialog
+                raise
 
             save_form_screenshot(
                 page,
@@ -735,7 +959,7 @@ def discover_inquiry_form(
                 logger.warning("Inquiry control changed before click, skipping")
                 continue
             control.click(
-                timeout=FORM_CLICK_TIMEOUT
+                **options, timeout=FORM_CLICK_TIMEOUT
             )
 
             logger.info(
@@ -800,6 +1024,7 @@ def discover_inquiry_form(
 
         except PlaywrightError as exc:
 
+            save_form_screenshot(page, "inquiry_interaction_failed")
             logger.warning(
                 "Inquiry control interaction failed: %s",
                 exc,

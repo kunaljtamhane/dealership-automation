@@ -26,6 +26,7 @@ from src.config import (
 )
 
 from src.homepage import dismiss_popups
+from src.inventory_routes import model_routes, expand_models, extra_details, log_listing_samples
 from src.conditions import classify_inventory_condition
 
 
@@ -74,6 +75,10 @@ def score_inventory_link(link: dict) -> tuple[int, list[str]]:
 
     combined = f"{text} {path}"
 
+    # Scheduling pages can include "new vehicle" in their URL.
+    if re.search(r"\btest\s*drive\b", combined):
+        return 0, ["Excluded test drive link"]
+
     # Detect inventory condition parameters.
     condition_keys = {
         "type",
@@ -90,6 +95,14 @@ def score_inventory_link(link: dict) -> tuple[int, list[str]]:
         if key in condition_keys
         for value in values
     }
+
+    # Some dealer search menus encode condition as tp=new.
+    # Treat an exact query value as evidence, preserving the original URL.
+    if parsed_url.path.lower().startswith("/search/"):
+        conditions.update(value.strip() for value in query.get("tp", []))
+        if any(normalize_text(value) in {"used", "pre owned", "preowned", "cpo", "certified"}
+               for value in query.get("tp", [])):
+            return 0, ["Excluded used or pre-owned inventory"]
 
     # Exclude used and certified pre-owned inventory.
     if re.search(
@@ -199,6 +212,7 @@ def score_inventory_link(link: dict) -> tuple[int, list[str]]:
         "series",
         "body",
         "bodystyle",
+        "ev",
         "trim",
     }
 
@@ -255,6 +269,7 @@ def rank_inventory_links(links: list[dict]) -> list[dict]:
         len(candidates),
     )
 
+    model_routes(candidates, links)
     return candidates[:MAX_INVENTORY_CANDIDATES]
 
 
@@ -314,7 +329,7 @@ def display_inventory_candidates(
 def inspect_inventory(page: Page) -> dict:
     """Collect visible evidence of individual vehicle inventory."""
 
-    return page.evaluate(
+    evidence = page.evaluate(
         r"""
         () => {
             const visible = element => {
@@ -493,6 +508,11 @@ def inspect_inventory(page: Page) -> dict:
         }
         """
     )
+
+    if not evidence["detail_links"] and evidence["vehicle_years"] >= 2:
+        evidence["detail_links"] = len(extra_details(page))
+    return evidence
+
 
 
 # ============================================================
@@ -831,6 +851,10 @@ def navigate_to_inventory(
                 "used",
                 "mixed",
             }
+
+            if new_destination and not evidence["empty_inventory"] and not is_valid_inventory(evidence):
+                log_listing_samples(page)
+                expand_models(candidate, evidence, attempts, MAX_INVENTORY_ATTEMPTS)
 
             # Reject model selection pages without
             # identifiable individual vehicles.
