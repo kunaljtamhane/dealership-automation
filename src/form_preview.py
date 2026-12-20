@@ -9,6 +9,13 @@ from src.customer import TEST_CUSTOMER
 from src.forms import inspect_form_fields
 from src.form_filling import fill_inquiry_form
 
+from src.form_validation import (
+    validate_form_readiness,
+    validate_browser_form,
+    combine_validation_results,
+    display_validation_diagnostics,
+)
+
 
 logger = logging.getLogger("dealership_automation")
 
@@ -158,6 +165,22 @@ def preview_form_filling(
 
                     element.required = Boolean(field.required);
                     element.disabled = Boolean(field.disabled);
+                    const allowedConstraints = [
+                        "pattern",
+                        "minlength",
+                        "maxlength",
+                        "min",
+                        "max",
+                        "step"
+                    ];
+
+                    for (const name of allowedConstraints) {
+                        const value = field.constraints?.[name];
+
+                        if (value !== undefined && value !== null) {
+                            element.setAttribute(name, String(value));
+                        }
+                    }
 
                     if (field.tag === "select") {
                         for (const text of field.options || []) {
@@ -203,6 +226,46 @@ def preview_form_filling(
             discovered[0],
             TEST_CUSTOMER,
         )
+        # Phase 6.3: Validate populated fields.
+        logger.info("Starting field validation")
+
+        field_validation = validate_form_readiness(
+            form,
+            result,
+            TEST_CUSTOMER,
+        )
+
+        logger.info(
+            "Field validation status: %s",
+            field_validation["status"],
+        )
+
+        # Validate HTML constraints in Chromium.
+        logger.info("Starting browser validation")
+
+        browser_validation = validate_browser_form(
+            preview
+        )
+
+        logger.info(
+            "Browser validation status: %s",
+            browser_validation["status"],
+        )
+
+        logger.info(
+            "Browser controls checked: %d",
+            browser_validation["checked"],
+        )
+
+        # Combine both validation layers.
+        validation = combine_validation_results(
+            field_validation,
+            browser_validation,
+        )
+
+        display_validation_diagnostics(validation)
+
+        result["validation"] = validation
 
         SCREENSHOTS_DIR.mkdir(
             parents=True,

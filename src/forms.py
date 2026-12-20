@@ -221,6 +221,21 @@ def inspect_form_fields(page: Page) -> list[dict]:
                                 field.getAttribute("aria-required")
                                     === "true",
                             disabled: Boolean(field.disabled),
+                            constraints: Object.fromEntries(
+                                [
+                                    "pattern",
+                                    "minlength",
+                                    "maxlength",
+                                    "min",
+                                    "max",
+                                    "step"
+                                ]
+                                .filter(name => field.hasAttribute(name))
+                                .map(name => [
+                                    name,
+                                    field.getAttribute(name)
+                                ])
+                            ),
                             options:
                                 field.tagName === "SELECT"
                                 ? Array.from(field.options)

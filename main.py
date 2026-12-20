@@ -33,6 +33,12 @@ from src.field_mapping import (
     display_mapping_diagnostics,
 )
 from src.form_preview import preview_form_filling
+from src.form_validation import (
+    READY,
+    REVIEW_REQUIRED,
+    NOT_READY,
+)
+
 
 logger = setup_logger()
 
@@ -94,10 +100,78 @@ def parse_arguments() -> argparse.Namespace:
     parser.add_argument(
         "--preview-fill",
         action="store_true",
-        help="Populate an offline copy of the inquiry form",
+        help="Populate and validate an offline copy of the inquiry form",
     )
 
     return parser.parse_args()
+
+
+def report_preview(mapping: dict, result: dict) -> int:
+    """Report offline readiness. Exit 2 when manual review is needed."""
+
+    validation = result.get("validation")
+    if not validation:
+        logger.error("Validation results unavailable")
+        return 1
+
+    expected = set(mapping["mapped"])
+    actual = set(result["filled"])
+    skipped = set(result["skipped"])
+    statuses = {
+        validation["status"],
+        validation["field_status"],
+        validation["browser_status"],
+    }
+
+    status = validation["status"]
+    if (
+        not statuses <= {READY, REVIEW_REQUIRED, NOT_READY}
+        or NOT_READY in statuses
+        or validation["errors"]
+        or validation.get("submission_enabled") is not False
+        or result["failed"]
+        or not actual
+        or actual - expected
+        or skipped - expected
+        or actual & skipped
+        or expected - actual - skipped
+    ):
+        status = NOT_READY
+    elif (
+        REVIEW_REQUIRED in statuses
+        or validation["warnings"]
+        or skipped
+        or result["ambiguous"]
+        or mapping["ambiguous"]
+        or result["unmapped"]
+        or mapping["unmapped"]
+    ):
+        status = REVIEW_REQUIRED
+
+    logger.info("=" * 65)
+    logger.info("FINAL READINESS REPORT")
+    logger.info("=" * 65)
+    logger.info("Mapped fields: %d", len(expected))
+    logger.info("Verified fields: %d", len(actual))
+    logger.info("Field validation: %s", validation["field_status"])
+    logger.info("Browser validation: %s", validation["browser_status"])
+    logger.info("Validation errors: %d", len(validation["errors"]))
+    logger.info("Review warnings: %d", len(validation["warnings"]))
+    logger.info("Final readiness: %s", status)
+    logger.info("No information entered on the dealership website")
+    logger.info("Submission disabled")
+    logger.info("=" * 65)
+
+    if status == NOT_READY:
+        logger.error("Offline form validation or field verification failed")
+        return 1
+
+    if status == REVIEW_REQUIRED:
+        logger.warning("Manual review required")
+        return 2
+
+    logger.info("Offline form validation successful")
+    return 0
 
 
 def run(
@@ -281,40 +355,10 @@ def run(
                 "Field mapping completed successfully"
             )
 
-            # Phase 6.2: Offline form filling preview
+            # Phase 6.3: Offline filling and validation
             if preview_fill:
-
-                result = preview_form_filling(
-                    inquiry_page,
-                    inquiry_form,
-                )
-
-                expected = set(mapping["mapped"])
-                actual = set(result["filled"])
-
-                if (
-                    result["failed"]
-                    or result["skipped"]
-                    or result["ambiguous"]
-                    or mapping["ambiguous"]
-                    or result["unmapped"]
-                    or mapping["unmapped"]
-                    or actual != expected
-                ):
-                    logger.error(
-                        "Offline form filling verification failed"
-                    )
-                    return 1
-
-                logger.info(
-                    "All mapped fields filled and verified"
-                )
-
-                logger.info(
-                    "No information entered on the dealership website"
-                )
-
-                return 0
+                result = preview_form_filling(inquiry_page, inquiry_form)
+                return report_preview(mapping, result)
 
             logger.info(
                 "Inspection mode: No customer information "
@@ -323,7 +367,7 @@ def run(
 
             return 0
 
-            
+
     except PlaywrightTimeoutError:
         logger.error("Navigation or browser action timed out")
         return 1
