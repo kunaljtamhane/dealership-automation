@@ -97,6 +97,9 @@ def validate_form_readiness(
     errors = []
     warnings = []
     validated = []
+    for index, field in enumerate(form["fields"]):
+        if not field.get("disabled") and field.get("required_by") and field.get("optional_by"):
+            warnings.append(f"Conflicting requirement markers at index {index}")
     if form.get("required_flags_uncertain"):
         warnings.append(
             "Starred labels without required flags. Review selection requirements manually"

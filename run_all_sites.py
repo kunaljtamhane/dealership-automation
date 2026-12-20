@@ -114,6 +114,56 @@ def resolve_availability(card, detail):
     return "UNKNOWN", "NONE"
 
 
+def review_details(text, outcome):
+    """Explain review decisions without copying labels or field values."""
+    checks = {}
+    current = None
+    captcha = ""
+    flags = []
+    indexes = set()
+    for line in text.splitlines():
+        match = LOG_LINE.match(line)
+        if not match:
+            continue
+        level, message = match.groups()
+        if level == "INFO":
+            if message == "INQUIRY FORM ANALYSIS":
+                checks.clear()
+                captcha = ""
+                current = None
+            if message in ("CAPTCHA indicator detected: True", "CAPTCHA indicator detected: False"):
+                captcha = message.split(": ")[1]
+            if message.startswith("Field "):
+                current = None
+                field = re.fullmatch(r"Field (\d+) \| Tag: \w+ \| Type: (checkbox|radio)", message)
+                if field:
+                    current = int(field[1]) - 1
+                    checks[current] = (field[2], [])
+            if current is not None and message.startswith("Requirement evidence | required="):
+                raw = message.partition("required=")[2].partition(" | optional=")[0]
+                markers = [m for m in re.findall(r"'([^']+)'", raw) if m in {
+                    "required", "aria-required", "data-required", "data-rule-required",
+                    "data-val-required", "wrapper.data-required", "gfield_contains_required",
+                    "selection label",
+                }]
+                checks[current] = (checks[current][0], markers)
+        if level == "WARNING" and outcome == "REVIEW_REQUIRED":
+            selection = re.fullmatch(r"(?:Required selection needs manual review|Manual selection required) at index (\d+)", message)
+            if selection:
+                indexes.add(int(selection[1]))
+            elif message.startswith("Starred labels without required flags"):
+                flags.append("Unclear selection requirements")
+            elif message.startswith("Conflicting requirement markers"):
+                flags.append("Conflicting requirement markers")
+    for index in sorted(indexes):
+        kind, markers = checks.get(index, ("selection", []))
+        evidence = f" ({', '.join(markers)})" if markers else ""
+        flags.append(f"Required {kind} at index {index}{evidence}")
+    if outcome == "REVIEW_REQUIRED" and not flags:
+        flags.append("See validation diagnostics")
+    return {"review_reason": " | ".join(dict.fromkeys(flags)), "captcha_detected": captcha}
+
+
 def parse_log(text, code):
     info, problems, detail = {}, [], {}
     report = None
@@ -186,6 +236,7 @@ def parse_log(text, code):
             outcome = "HTTP_403"
 
     return {
+        **review_details(text, outcome),
         "stage": stage, "homepage_http": info.get("HTTP status", ""),
         "outcome": outcome, "exit_code": code, "reason": reason,
         "vin": vin, "card_status": card, "detail_status": details,
@@ -273,6 +324,10 @@ def main():
                      if data['availability'] else "not evaluated")
             print(f"  {data['outcome']} | {data['verified'] or '-'}/{data['mapped'] or '-'} "
                   f"verified | {stock} | {seconds}s", flush=True)
+            if data["captcha_detected"] == "True":
+                print("  Human verification indicator detected", flush=True)
+            if data["outcome"] == "REVIEW_REQUIRED":
+                print(" ", data["review_reason"], flush=True)
             if data["outcome"] != "READY":
                 print(" ", data["reason"], data["diagnostics"][:300], flush=True)
     except KeyboardInterrupt:

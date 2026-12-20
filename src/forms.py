@@ -252,6 +252,39 @@ def inspect_form_fields(page: Page) -> list[dict]:
                             )
                             .join(" ");
 
+                        // Keep positive and negative evidence separate. An absent
+                        // required attribute is not an explicit optional marker.
+                        const requiredBy = [];
+                        const optionalBy = [];
+                        if (field.required) requiredBy.push("required");
+                        function flag(el, key, prefix = "") {
+                            const value = el.getAttribute(key)?.trim().toLowerCase();
+                            if (value === "true" || (key === "data-required" && value === "1"))
+                                requiredBy.push(prefix + key);
+                            if (value === "false" || (key === "data-required" && value === "0"))
+                                optionalBy.push(prefix + key);
+                        }
+                        flag(field, "aria-required");
+                        flag(field, "data-required");
+                        flag(field, "data-rule-required");
+                        if (field.getAttribute("data-val-required")?.trim())
+                            requiredBy.push("data-val-required");
+                        const wrapper = field.parentElement?.closest(".gfield, .form-group, [data-required]");
+                        if (wrapper && wrapper !== container && wrapper.matches("div,li,span,label") &&
+                            wrapper.querySelectorAll('input:not([type=hidden]),select,textarea,[role=textbox],[role=combobox]').length === 1) {
+                            flag(wrapper, "data-required", "wrapper.");
+                            if (wrapper.classList.contains("gfield_contains_required"))
+                                requiredBy.push("gfield_contains_required");
+                        }
+                        if (["checkbox", "radio"].includes(field.type)) {
+                            for (const text of [...labels, labelledBy, field.getAttribute("aria-label") || ""]) {
+                                if (/^\s*\*|\*\s*:?\s*$|\(required\)\s*$/i.test(text))
+                                    requiredBy.push("selection label");
+                                if (/\(optional\)\s*$/i.test(text))
+                                    optionalBy.push("selection label");
+                            }
+                        }
+
                         groups.get(container).push({
                             tag: field.tagName.toLowerCase(),
                             type: field.type || "",
@@ -265,11 +298,10 @@ def inspect_form_fields(page: Page) -> list[dict]:
                             label: labels.join(" "),
                             autocomplete:
                                 field.getAttribute("autocomplete") || "",
-                            required:
-                                field.required ||
-                                field.getAttribute("aria-required")
-                                    === "true",
-                            disabled: Boolean(field.disabled),
+                            required: requiredBy.length > 0,
+                            required_by: requiredBy,
+                            optional_by: optionalBy,
+                            disabled: field.matches(":disabled") || Boolean(field.disabled),
                             constraints: Object.fromEntries(
                                 [
                                     "pattern",
@@ -596,7 +628,10 @@ def score_inquiry_form(form: dict) -> int:
 
 def _missing_required_flags(form: dict) -> bool:
     fields = [f for f in form["fields"] if not f.get("disabled")]
-    if any(f.get("required") for f in fields):
+    # Additional wrapper metadata must not suppress the delayed native check.
+    if any(f.get("required") and (
+        "required_by" not in f or {"required", "aria-required"}.intersection(f["required_by"])
+    ) for f in fields):
         return False
     choices = any(f["type"] in ("checkbox", "radio") for f in fields)
     starred = sum(
@@ -632,10 +667,15 @@ def _recheck_required_flags(page: Page, form: dict) -> dict | None:
             return None
 
     # Sites may update contact and consent fields in separate render cycles.
-    if any(f["required"] and not f["disabled"] for f in form["fields"]):
+    if not _missing_required_flags(form):
         logger.info("Required flags detected during recheck")
         return form
-    form["required_flags_uncertain"] = True
+    choices = [f for f in form["fields"]
+               if not f["disabled"] and f["type"] in ("checkbox", "radio")]
+    if choices and all(f["required"] or f.get("optional_by") for f in choices):
+        logger.info("Selection requirements identified from explicit metadata")
+    else:
+        form["required_flags_uncertain"] = True
     return form
 
 
@@ -748,6 +788,11 @@ def display_form_diagnostics(form: dict) -> None:
         logger.info(
             "Autocomplete: %s",
             field["autocomplete"],
+        )
+
+        logger.info(
+            "Requirement evidence | required=%s | optional=%s",
+            field.get("required_by", []), field.get("optional_by", []),
         )
 
         logger.info(
