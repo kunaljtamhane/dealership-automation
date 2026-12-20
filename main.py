@@ -32,6 +32,7 @@ from src.field_mapping import (
     map_form_fields,
     display_mapping_diagnostics,
 )
+from src.form_preview import preview_form_filling
 
 logger = setup_logger()
 
@@ -90,11 +91,20 @@ def parse_arguments() -> argparse.Namespace:
         action="store_true",
         help="Run without displaying the browser",
     )
+    parser.add_argument(
+        "--preview-fill",
+        action="store_true",
+        help="Populate an offline copy of the inquiry form",
+    )
 
     return parser.parse_args()
 
 
-def run(url: str, headless: bool = False) -> int:
+def run(
+    url: str,
+    headless: bool = False,
+    preview_fill: bool = False,
+) -> int:
     """Execute the initial browser navigation workflow."""
 
     logger.info("Starting dealership automation")
@@ -246,7 +256,7 @@ def run(url: str, headless: bool = False) -> int:
             logger.info(
                 "Inquiry form discovery completed successfully"
             )
-            
+
             # Phase 6.1: Intelligent field mapping
             logger.info(
                 "Starting inquiry form field mapping"
@@ -270,6 +280,41 @@ def run(url: str, headless: bool = False) -> int:
             logger.info(
                 "Field mapping completed successfully"
             )
+
+            # Phase 6.2: Offline form filling preview
+            if preview_fill:
+
+                result = preview_form_filling(
+                    inquiry_page,
+                    inquiry_form,
+                )
+
+                expected = set(mapping["mapped"])
+                actual = set(result["filled"])
+
+                if (
+                    result["failed"]
+                    or result["skipped"]
+                    or result["ambiguous"]
+                    or mapping["ambiguous"]
+                    or result["unmapped"]
+                    or mapping["unmapped"]
+                    or actual != expected
+                ):
+                    logger.error(
+                        "Offline form filling verification failed"
+                    )
+                    return 1
+
+                logger.info(
+                    "All mapped fields filled and verified"
+                )
+
+                logger.info(
+                    "No information entered on the dealership website"
+                )
+
+                return 0
 
             logger.info(
                 "Inspection mode: No customer information "
@@ -301,6 +346,7 @@ def main() -> int:
     return run(
         url=args.url,
         headless=args.headless,
+        preview_fill=args.preview_fill,
     )
 
 
