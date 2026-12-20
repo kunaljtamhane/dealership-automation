@@ -118,6 +118,14 @@ def score_inventory_link(link: dict) -> tuple[int, list[str]]:
         score += 20
         reasons.append("New keyword +20")
 
+    # Match explicit new-inventory endpoints even with a brand in the label.
+    new_endpoint = bool(re.search(
+        r"/searchnew\.aspx/?$", parsed_url.path, re.IGNORECASE
+    ))
+    if new_endpoint:
+        score += 40
+        reasons.append("New inventory search endpoint +40")
+
     # Inventory URL pattern.
     if re.search(r"\binventory\b", path):
         score += 30
@@ -202,6 +210,7 @@ def score_inventory_link(link: dict) -> tuple[int, list[str]]:
     has_new_signal = (
         re.search(r"\bnew\b", combined)
         or "new" in conditions
+        or new_endpoint
     )
 
     if not has_new_signal:

@@ -178,6 +178,7 @@ def discover_vehicle_cards(page: Page) -> list[dict]:
                         yearMatch ? yearMatch[0] : "",
                     text:
                         text.trim().slice(0, 600),
+                    availability_text: text.trim(),
                     container:
                         describeElement(container),
                     interactive_elements:

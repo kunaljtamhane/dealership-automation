@@ -1,3 +1,6 @@
+from urllib.parse import urlsplit
+import re
+
 # Ordered from highest to lowest priority.
 INQUIRY_PATTERNS = [
     r"confirm availability",
@@ -15,6 +18,7 @@ INQUIRY_PATTERNS = [
     r"vehicle inquiry",
     r"request a quote",
     r"get\s+e[-\s]?price",
+    r"get\s+(?:(?:my|your|the)\s+)?out[-\s‑–]+the[-\s‑–]+door\s+price",
     r"get internet price",
     r"get today['’]s price",
     r"unlock price",
@@ -34,3 +38,17 @@ INQUIRY_SOURCE = (
     + "|".join(INQUIRY_PATTERNS)
     + r")\s*[!?]?\s*$"
 )
+
+
+# A dealer-branded price is a fallback only when its name matches the site.
+BRANDED_PRICE = r"get\s+(?:your\s+)?([a-z0-9&'’-]+(?:\s+[a-z0-9&'’-]+){0,3})\s+price"
+
+
+def matches_dealer_price(label: str, url: str) -> bool:
+    match = re.fullmatch(r"\s*" + BRANDED_PRICE + r"\s*[!?]?\s*", label, re.I)
+    if not match:
+        return False
+    name = re.sub(r"[^a-z0-9]", "", match[1].lower())
+    hostname = urlsplit(url).hostname or ""
+    domain = hostname.split(".")[-2] if "." in hostname else ""
+    return len(name) >= 4 and re.sub(r"[^a-z0-9]", "", domain).startswith(name)

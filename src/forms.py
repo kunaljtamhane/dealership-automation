@@ -17,10 +17,75 @@ from src.config import (
 )
 
 from src.vehicle_navigation import dismiss_cookie_notice
-from src.inquiry_patterns import INQUIRY_PATTERNS
-from src.inquiry_patterns import INQUIRY_PATTERNS
+from src.inquiry_patterns import (
+    BRANDED_PRICE,
+    INQUIRY_PATTERNS,
+    INQUIRY_SOURCE,
+    matches_dealer_price,
+)
+
 logger = logging.getLogger("dealership_automation")
 
+
+
+def _blocked_reason(control: Locator) -> str:
+    return control.evaluate(
+        r"""
+        el => {
+            const href = (el.getAttribute("href") || "").trim();
+            if (href && !/^https?:$/i.test(new URL(href, document.baseURI).protocol))
+                return "non-web link";
+            if (el.closest("footer, [role=contentinfo]")) return "footer";
+            if (el.matches(":disabled") || el.closest('[aria-disabled=true], [inert]'))
+                return "disabled";
+            const type = (el.getAttribute("type") || "").toLowerCase();
+            if (["submit", "image", "reset"].includes(type) ||
+                (el.form && ["submit", "image", "reset"].includes(el.type)) ||
+                (el.closest("form") && el.tagName === "BUTTON" && type !== "button"))
+                return "form action";
+            return "";
+        }
+        """, timeout=1500
+    )
+
+
+def _visible_text_candidates(page: Page) -> list[tuple[str, Locator]]:
+    """Handle anchors without href and buttons with decorative icons."""
+    expression = re.compile(rf"(?:{INQUIRY_SOURCE}|^\s*{BRANDED_PRICE}\s*[!?]?\s*$)", re.I)
+    controls = page.locator('a, button, [role="button"], [role="link"]').filter(
+        has_text=expression
+    )
+    results = []
+    for control in controls.all():
+        try:
+            if not control.is_visible():
+                continue
+            label = " ".join(control.inner_text(timeout=1500).split())
+            if not (re.fullmatch(INQUIRY_SOURCE, label, re.I)
+                    or matches_dealer_price(label, page.url)):
+                continue
+            aria = control.get_attribute("aria-label", timeout=1500) or ""
+            reason = _blocked_reason(control)
+            if aria and " ".join(aria.split()).casefold() != label.casefold():
+                reason = "conflicting aria-label"
+            if control.get_attribute("aria-labelledby", timeout=1500):
+                reason = "separate accessible label"
+            if reason:
+                logger.info("Skipped inquiry text %s (%s)", label, reason)
+                continue
+            logger.info("Matched inquiry by visible text: %s", label)
+            results.append((label, control))
+        except PlaywrightError:
+            continue
+    # Match the role-based search priority even when pricing appears first in the DOM.
+    def priority(candidate: tuple[str, Locator]) -> int:
+        label = candidate[0].rstrip("!?").rstrip()
+        for rank, pattern in enumerate(INQUIRY_PATTERNS):
+            if re.fullmatch(pattern, label, re.I):
+                return rank
+        return len(INQUIRY_PATTERNS)
+
+    return sorted(results, key=priority)
 
 
 def discover_inquiry_controls(
@@ -32,7 +97,7 @@ def discover_inquiry_controls(
 
     candidates = []
 
-    for pattern in INQUIRY_PATTERNS:
+    for pattern in [*INQUIRY_PATTERNS, BRANDED_PRICE]:
 
         expression = re.compile(
             rf"^\s*(?:{pattern})\s*[!?]?\s*$",
@@ -52,43 +117,7 @@ def discover_inquiry_controls(
                     if not control.is_visible():
                         continue
 
-                    # Avoid existing form submission buttons,
-                    # telephone links and email links.
-                    safe_to_open = control.evaluate(
-                        """
-                        element => {
-                            const href =
-                                element.getAttribute("href") || "";
-
-                            const type =
-                                element.getAttribute("type") || "";
-
-                            if (/^(tel:|mailto:|sms:)/i.test(href)) {
-                                return false;
-                            }
-
-                            if (element.closest("footer")) {
-                                return false;
-                            }
-
-                            if (type.toLowerCase() === "submit") {
-                                return false;
-                            }
-
-                            if (
-                                element.closest("form") &&
-                                element.tagName === "BUTTON" &&
-                                type.toLowerCase() !== "button"
-                            ) {
-                                return false;
-                            }
-
-                            return true;
-                        }
-                        """
-                    )
-
-                    if not safe_to_open:
+                    if _blocked_reason(control):
                         continue
 
                     label = (
@@ -97,12 +126,23 @@ def discover_inquiry_controls(
                         or pattern
                     ).strip()
 
+                    if pattern == BRANDED_PRICE:
+                        if candidates and any(
+                            text.casefold() == label.casefold() for text, _ in candidates
+                        ):
+                            continue
+                        if not matches_dealer_price(label, page.url):
+                            continue
+
                     candidates.append(
                         (label, control)
                     )
 
                 except PlaywrightError:
                     continue
+
+    if not candidates:
+        candidates = _visible_text_candidates(page)
 
     logger.info(
         "Inquiry controls discovered: %d",
@@ -146,12 +186,18 @@ def inspect_form_fields(page: Page) -> list[dict]:
                         );
                     };
 
-                    const fields = Array.from(
-                        document.querySelectorAll(
+                    const roots = [document];
+                    for (const root of roots) {
+                        for (const el of root.querySelectorAll("*")) {
+                            if (el.shadowRoot) roots.push(el.shadowRoot);
+                        }
+                    }
+                    const fields = roots.flatMap(root => Array.from(
+                        root.querySelectorAll(
                             'input, textarea, select, ' +
                             '[role="textbox"], [role="combobox"]'
                         )
-                    ).filter(element => {
+                    )).filter(element => {
 
                         if (!visible(element)) {
                             return false;
@@ -180,7 +226,7 @@ def inspect_form_fields(page: Page) -> list[dict]:
                             field.closest(
                                 '[role="dialog"], dialog, [aria-modal="true"]'
                             ) ||
-                            document.body;
+                            field.getRootNode().host?.shadowRoot || document.body;
 
                         if (!groups.has(container)) {
                             groups.set(container, []);
@@ -198,7 +244,7 @@ def inspect_form_fields(page: Page) -> list[dict]:
                             .split(/\s+/)
                             .filter(Boolean)
                             .map(id =>
-                                document.getElementById(id)
+                                field.getRootNode().getElementById(id)
                                     ?.innerText || ""
                             )
                             .join(" ");
@@ -274,7 +320,7 @@ def inspect_form_fields(page: Page) -> list[dict]:
 
                             return {
                                 container_tag:
-                                    container.tagName.toLowerCase(),
+                                    container.tagName?.toLowerCase() || "shadow-root",
                                 container_id:
                                     container.id || "",
                                 heading:
@@ -413,6 +459,7 @@ def wait_for_inquiry_form(
         FORM_LOAD_TIMEOUT / 1000
     )
 
+    forms = []
     while monotonic() < deadline:
 
         forms = inspect_form_fields(page)
@@ -430,6 +477,12 @@ def wait_for_inquiry_form(
 
         page.wait_for_timeout(500)
 
+    logger.info("Inquiry timeout | frames=%d | groups=%d", len(page.frames), len(forms))
+    for form in forms:
+        logger.info(
+            "Inquiry group | frame=%d | container=%s | fields=%d | score=%d",
+            form["frame_index"], form["container_tag"], len(form["fields"]), form["score"]
+        )
     return None
 
 
@@ -585,6 +638,10 @@ def discover_inquiry_form(
     logger.info("STARTING INQUIRY FORM DISCOVERY")
     logger.info("=" * 65)
 
+    try:
+        page.wait_for_load_state("load", timeout=3000)
+    except PlaywrightError:
+        logger.info("Page still loading after 3s, checking available controls")
     dismiss_cookie_notice(page)
 
     # First check whether the form is already visible.
@@ -671,6 +728,12 @@ def discover_inquiry_form(
                 page.context.pages
             )
 
+            # The page can re-render while the screenshot is taken.
+            current = control.get_attribute("aria-label", timeout=1500) or control.inner_text(timeout=1500)
+            if (" ".join(current.split()).casefold() != " ".join(label.split()).casefold()
+                    or _blocked_reason(control)):
+                logger.warning("Inquiry control changed before click, skipping")
+                continue
             control.click(
                 timeout=FORM_CLICK_TIMEOUT
             )

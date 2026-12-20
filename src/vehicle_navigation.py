@@ -24,7 +24,15 @@ from src.vehicle_verification import (
     url_contains_vin,
 )
 
+from src.vehicle_availability import (
+    UNKNOWN,
+    UNAVAILABLE,
+    classify_vehicle_availability,
+    rank_available_vehicles,
+)
 from src.inquiry_patterns import INQUIRY_SOURCE
+
+
 logger = logging.getLogger("dealership_automation")
 
 
@@ -500,6 +508,14 @@ def inspect_vehicle_details(
             const recommendationPattern =
                 /(?:more new .{0,60} in stock|similar vehicles|related vehicles|you may also like|recommended vehicles|other vehicles you may like|recently viewed vehicles|other vehicles in stock)/i;
 
+            // Keep a similar-vehicle call to action intact for availability.
+            // Use a separate excerpt so VIN verification stays unchanged.
+            const availabilityText = text
+                .replace(/contact\s+dealer\s+to\s+find\s+similar\s+vehicles/gi,
+                         "Contact Dealer to find similar-vehicles")
+                .split(recommendationPattern)[0]
+                .slice(0, 3500);
+
             const primaryText = text.split(
                 recommendationPattern
             )[0];
@@ -611,6 +627,7 @@ def inspect_vehicle_details(
                 visible_vins: visibleVins,
 
                 primary_vins: primaryVins,
+                availability_text: availabilityText,
 
                 distinct_vins: visibleVins.length,
 
@@ -920,6 +937,22 @@ def restore_inventory(
 # 10. AUTOMATIC VEHICLE NAVIGATION
 # ============================================================
 
+def accept_vehicle_availability(vehicle: dict, evidence: dict) -> bool:
+    """Recheck the verified vehicle before handing it to form discovery."""
+    detail = classify_vehicle_availability(evidence.get("availability_text", ""))
+    card = vehicle.get("availability", UNKNOWN)
+    logger.info("VIN %s | Card: %s | Details: %s", vehicle["vin"], card, detail)
+    if UNAVAILABLE in (card, detail):
+        logger.info("Skipping unavailable vehicle: %s", vehicle["vin"])
+        return False
+
+    # Only update the ranked copy. Missing detail status is not confirmation.
+    vehicle["detail_availability"] = detail
+    if detail != UNKNOWN:
+        vehicle["availability"] = detail
+    return True
+
+
 def navigate_to_vehicle(
     page: Page,
     vehicles: list[dict],
@@ -954,6 +987,9 @@ def navigate_to_vehicle(
             re.IGNORECASE,
         )
     ]
+
+    # Rank before applying the attempt limit.
+    eligible_vehicles = rank_available_vehicles(eligible_vehicles)
 
     if not eligible_vehicles:
         logger.error(
@@ -1051,6 +1087,8 @@ def navigate_to_vehicle(
                         )
 
                         if valid:
+                            if not accept_vehicle_availability(vehicle, evidence):
+                                continue
 
                             logger.info(
                                 "VEHICLE DETAILS SUCCESSFULLY OPENED"
@@ -1179,6 +1217,10 @@ def navigate_to_vehicle(
                 )
 
                 if valid:
+                    if not accept_vehicle_availability(vehicle, evidence):
+                        if target_page != page:
+                            target_page.close()
+                        break
 
                     logger.info("=" * 65)
 

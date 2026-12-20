@@ -184,7 +184,9 @@ def classify_field(field: dict) -> str | None:
     if field_type == "email":
         evidence.add("email")
 
-    if field_type == "tel":
+    # Some postal-code inputs use tel to request a numeric keypad.
+    # Keep independent phone labels and autocomplete tokens as conflicts.
+    if field_type == "tel" and "postal-code" not in autocomplete:
         evidence.add("phone")
 
     attributes = [
