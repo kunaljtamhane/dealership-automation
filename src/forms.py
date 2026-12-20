@@ -17,27 +17,10 @@ from src.config import (
 )
 
 from src.vehicle_navigation import dismiss_cookie_notice
-
-
+from src.inquiry_patterns import INQUIRY_PATTERNS
+from src.inquiry_patterns import INQUIRY_PATTERNS
 logger = logging.getLogger("dealership_automation")
 
-
-# Ordered from highest to lowest priority.
-INQUIRY_PATTERNS = [
-    r"confirm availability",
-    r"check availability",
-    r"request more information",
-    r"request information",
-    r"get more information",
-    r"request more info",
-    r"get more info",
-    r"contact dealer",
-    r"contact the dealer",
-    r"inquire now",
-    r"ask a question",
-    r"vehicle inquiry",
-    r"request a quote",
-]
 
 
 def discover_inquiry_controls(

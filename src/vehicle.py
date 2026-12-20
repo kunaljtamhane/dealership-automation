@@ -230,10 +230,91 @@ def discover_vehicle_cards(page: Page) -> list[dict]:
                 processVehicle(vin, element);
             }
 
+            // Some listings expose VINs only in the detail page links.
+            if (vehicles.size === 0) {
+                const detailPath =
+                    /\/(?:inventory\/new-|vehicle-details\/|vehicledetails\/|vdp\/|new\/)/i;
+                const excluded =
+                    /(?:^|[^a-z0-9])(?:used|pre[-_ ]?owned|certified|cpo|window[-_ ]?sticker|carfax|autocheck|compare|print|share|test[-_ ]?drive)(?:$|[^a-z0-9])/i;
+                const urlVin =
+                    /(?<![A-Z0-9])[A-HJ-NPR-Z0-9]{17}(?![A-Z0-9])/g;
+
+                for (const link of root.querySelectorAll("a[href]")) {
+                    if (!visible(link) || link.closest("header, nav, footer")) {
+                        continue;
+                    }
+
+                    let url, path;
+                    try {
+                        url = new URL(link.href, window.location.href);
+                        path = decodeURIComponent(url.pathname);
+                    } catch {
+                        continue;
+                    }
+
+                    if (
+                        !["http:", "https:"].includes(url.protocol) ||
+                        url.origin !== window.location.origin ||
+                        url.username || url.password ||
+                        !detailPath.test(path) || /\.pdf$/i.test(path)
+                    ) {
+                        continue;
+                    }
+
+                    const description = describeElement(link);
+                    const title = description.text + " " + description.aria_label;
+                    const sources = [path];
+                    const conditions = [path, title];
+                    for (const [key, value] of url.searchParams) {
+                        if (/^(vin|vehicle_?vin)$/i.test(key)) {
+                            sources.push(value);
+                        }
+                        if (/^(type|condition|vehicle_?condition)$/i.test(key)) {
+                            conditions.push(value);
+                        }
+                    }
+                    if (conditions.some(value => excluded.test(value))) {
+                        continue;
+                    }
+
+                    const matches = new Set(
+                        (sources.join(" ").toUpperCase().match(urlVin) || [])
+                            .filter(validVin)
+                    );
+                    if (matches.size !== 1) {
+                        continue;
+                    }
+
+                    const [vin] = matches;
+                    if (vehicles.has(vin)) {
+                        continue;
+                    }
+
+                    // A link alone cannot reliably identify nearby stock or price.
+                    vehicles.set(vin, {
+                        vin,
+                        stock_number: "",
+                        price: "",
+                        year: (path.match(/\b20[2-3]\d\b/) || [""])[0],
+                        text: title.trim(),
+                        container: description,
+                        interactive_elements: [description],
+                        pointer_elements: [],
+                        html_preview: link.outerHTML.slice(0, 1200),
+                        discovery_source: "detail_url"
+                    });
+                }
+            }
+
             return Array.from(vehicles.values());
         }
         """
     )
+
+    if vehicles and vehicles[0].get("discovery_source") == "detail_url":
+        logger.info("Discovered vehicles from detail URLs")
+    elif not vehicles:
+        logger.warning("No eligible VINs found in card text, data-vin or detail URLs")
 
     logger.info(
         "Individual vehicles discovered: %d",

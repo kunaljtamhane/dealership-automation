@@ -3,6 +3,7 @@ import re
 
 from datetime import datetime
 from time import monotonic
+from urllib.parse import urlparse
 
 from playwright.sync_api import (
     Page,
@@ -18,12 +19,21 @@ from src.config import (
     SCREENSHOTS_DIR,
 )
 
+from src.vehicle_verification import (
+    verify_vehicle_details,
+    url_contains_vin,
+)
 
+from src.inquiry_patterns import INQUIRY_SOURCE
 logger = logging.getLogger("dealership_automation")
 
 
+# ============================================================
+# 1. COOKIE NOTICE HANDLING
+# ============================================================
+
 def dismiss_cookie_notice(page: Page) -> bool:
-    """Dismiss visible cookie notices without accepting cookies."""
+    """Dismiss cookie notices without accepting optional cookies."""
 
     logger.info("Checking for cookie notices")
 
@@ -33,6 +43,8 @@ def dismiss_cookie_notice(page: Page) -> bool:
         r"close cookie notification|"
         r"dismiss cookie banner|"
         r"dismiss cookie notice|"
+        r"deny marketing cookies|"
+        r"reject optional cookies|"
         r"reject all cookies|"
         r"reject all|"
         r"necessary only)$",
@@ -66,6 +78,35 @@ def dismiss_cookie_notice(page: Page) -> bool:
 
                 return True
 
+            # Handle generic buttons inside cookie containers.
+            containers = frame.locator(
+                '[class*="cookie" i]:visible, '
+                '[id*="cookie" i]:visible, '
+                '[aria-label*="cookie" i]:visible, '
+                '[class*="consent" i]:visible'
+            )
+
+            generic_controls = containers.get_by_role(
+                "button",
+                name=re.compile(
+                    r"^(decline|close|close button|dismiss|×)$",
+                    re.IGNORECASE,
+                ),
+            )
+
+            for control in generic_controls.all():
+
+                if not control.is_visible():
+                    continue
+
+                control.click(timeout=2_000)
+
+                logger.info(
+                    "Cookie container dismissed"
+                )
+
+                return True
+
         except PlaywrightError as exc:
             logger.debug(
                 "Cookie dismissal failed: %s",
@@ -77,82 +118,217 @@ def dismiss_cookie_notice(page: Page) -> bool:
     return False
 
 
+# ============================================================
+# 2. DIRECT VEHICLE URL DISCOVERY
+# ============================================================
+
+def find_direct_vehicle_urls(
+    page: Page,
+    vehicle: dict,
+) -> list[str]:
+    """Find vehicle detail URLs containing the selected VIN."""
+
+    vin = vehicle.get("vin", "").upper().strip()
+
+    if not vin:
+        return []
+
+    urls = []
+
+    # Reuse URLs discovered by vehicle.py.
+    for element in vehicle.get(
+        "interactive_elements",
+        [],
+    ):
+
+        href = element.get("href", "")
+
+        if href:
+            urls.append(href)
+
+    # Search the current inventory page for matching URLs.
+    discovered_urls = page.locator(
+        "a[href]"
+    ).evaluate_all(
+        """
+        elements => elements.map(
+            element => element.href
+        )
+        """
+    )
+
+    urls.extend(discovered_urls)
+
+    inventory_host = urlparse(page.url).hostname
+
+    matched_urls = []
+    seen = set()
+
+    for url in urls:
+
+        if not url or url in seen:
+            continue
+
+        seen.add(url)
+
+        try:
+            parsed = urlparse(url)
+
+            if parsed.scheme not in {"http", "https"}:
+                continue
+
+            # Only follow same-host direct vehicle URLs.
+            if parsed.hostname != inventory_host:
+                continue
+
+            if parsed.username or parsed.password:
+                continue
+
+        except ValueError:
+            continue
+
+        if not url_contains_vin(url, vin):
+            continue
+
+        # Exclude unrelated vehicle actions.
+        if re.search(
+            r"window[-_]?sticker|"
+            r"carfax|autocheck|"
+            r"credit|financ|"
+            r"trade[-_]?in|"
+            r"compare|"
+            r"test[-_]?drive|"
+            r"brochure|"
+            r"print|"
+            r"share|"
+            r"\.pdf(?:$|\?)",
+            url,
+            re.IGNORECASE,
+        ):
+            continue
+
+        matched_urls.append(url)
+
+    # Prefer recognizable vehicle detail URL patterns.
+    matched_urls.sort(
+        key=lambda url: bool(
+            re.search(
+                r"/inventory/new-|"
+                r"/vehicle-details/|"
+                r"/vehicledetails/|"
+                r"/vdp/|"
+                r"/new-|"
+                r"/details",
+                url,
+                re.IGNORECASE,
+            )
+        ),
+        reverse=True,
+    )
+
+    logger.info(
+        "Direct VIN-matching URLs discovered: %d",
+        len(matched_urls),
+    )
+
+    return matched_urls
+
+
+# ============================================================
+# 3. VEHICLE CARD IDENTIFICATION
+# ============================================================
+
 def locate_vehicle_card(
     page: Page,
     vin: str,
 ) -> Locator | None:
-    """Locate a vehicle container using its discovered VIN."""
+    """Locate a complete vehicle card using the selected VIN."""
 
     logger.info(
         "Locating vehicle card for VIN: %s",
         vin,
     )
 
-    # Only use valid VIN-shaped values in selectors.
     if not re.fullmatch(
         r"[A-HJ-NPR-Z0-9]{17}",
         vin,
     ):
         return None
 
-    # Strategy 1: VIN stored as an HTML identifier.
-    selectors = [
-        f'[id="{vin}"]',
-        f'[data-vin="{vin}" i]',
-    ]
+    card_selectors = (
+        '[class*="vehicle-card" i], '
+        '[class*="vehicleCard" i], '
+        '[class*="inventory-item" i], '
+        '[class*="inventory-card" i], '
+        '[class*="vehicle-listing" i], '
+        '[class*="vehicle-tile" i], '
+        '[class*="result-wrap" i], '
+        'article'
+    )
 
-    for selector in selectors:
+    # Locate full cards before selecting smaller VIN elements.
+    cards = page.locator(card_selectors).filter(
+        has_text=vin
+    )
 
-        matches = page.locator(selector)
+    for card in cards.all():
 
-        for match in matches.all():
+        if not card.is_visible():
+            continue
 
-            if match.is_visible():
+        text = card.inner_text(timeout=2_000)
 
-                logger.info(
-                    "Vehicle container located using VIN attribute"
-                )
-
-                return match
-
-    # Strategy 2: Common card containers containing VIN text.
-    card_selectors = [
-        '[class*="vehicle-card" i]',
-        '[class*="vehicleCard" i]',
-        '[class*="inventory-item" i]',
-        '[class*="inventory-card" i]',
-        '[class*="vehicle-listing" i]',
-        '[class*="vehicle-tile" i]',
-        'article',
-    ]
-
-    for selector in card_selectors:
-
-        matches = page.locator(selector).filter(
-            has_text=vin
+        vins = set(
+            re.findall(
+                r"\b[A-HJ-NPR-Z0-9]{17}\b",
+                text,
+            )
         )
 
-        for match in matches.all():
+        if len(vins) == 1:
 
-            if not match.is_visible():
-                continue
-
-            text = match.inner_text(timeout=2_000)
-
-            vins = set(
-                re.findall(
-                    r"\b[A-HJ-NPR-Z0-9]{17}\b",
-                    text,
-                )
+            logger.info(
+                "Vehicle card located using VIN text"
             )
 
-            if len(vins) == 1:
+            return card
 
-                logger.info(
-                    "Vehicle card located using VIN text"
-                )
+    # Locate VIN-bearing attributes.
+    attribute_matches = page.locator(
+        f'[id="{vin}"], '
+        f'[data-vin="{vin}" i]'
+    )
 
-                return match
+    for match in attribute_matches.all():
+
+        if not match.is_visible():
+            continue
+
+        # Prefer an enclosing card when the VIN attribute
+        # belongs to a smaller child element.
+        ancestor = match.locator(
+            "xpath=ancestor::*["
+            "contains(@class, 'vehicle-card') or "
+            "contains(@class, 'result-wrap') or "
+            "contains(@class, 'inventory-item')"
+            "][1]"
+        )
+
+        if (
+            ancestor.count() > 0
+            and ancestor.first.is_visible()
+        ):
+            logger.info(
+                "Enclosing vehicle container located"
+            )
+
+            return ancestor.first
+
+        logger.info(
+            "Vehicle container located using VIN attribute"
+        )
+
+        return match
 
     logger.warning(
         "Unable to locate vehicle container"
@@ -161,6 +337,10 @@ def locate_vehicle_card(
     return None
 
 
+# ============================================================
+# 4. VEHICLE NAVIGATION CONTROLS
+# ============================================================
+
 def find_vehicle_controls(
     card: Locator,
 ) -> list[tuple[str, Locator]]:
@@ -168,18 +348,43 @@ def find_vehicle_controls(
 
     controls = []
 
-    # Strategy 1: Explicit vehicle details links.
-    explicit_links = card.locator(
-        'a[aria-label*="vehicle details" i], '
-        'a[aria-label*="view details" i], '
-        'a[title*="vehicle details" i]'
+    # Prefer conventional vehicle URLs.
+    conventional_links = card.locator(
+        'a[href*="/vehicle-details/" i], '
+        'a[href*="/vehicledetails/" i], '
+        'a[href*="/vdp/" i], '
+        'a[href*="/inventory/new-" i], '
+        'a[href*="/new/" i], '
+        'a[href*="/new-" i]'
     )
 
     controls.append(
-        ("Explicit vehicle details link", explicit_links)
+        ("Conventional vehicle URL", conventional_links)
     )
 
-    # Strategy 2: Conventional details buttons or links.
+    # Include the container itself when it is clickable.
+    if card.evaluate(
+        """
+        element =>
+            element.matches('a[href], [role="link"]')
+        """
+    ):
+        controls.append(
+            ("Vehicle container link", card)
+        )
+
+    # Handle JavaScript-driven vehicle cards.
+    clickable_cards = card.locator(
+        '[role="link"][class*="vehicle" i], '
+        '[role="link"][aria-label*="vehicle" i], '
+        '[role="link"][aria-label*="details" i]'
+    )
+
+    controls.append(
+        ("Clickable vehicle card", clickable_cards)
+    )
+
+    # Conventional vehicle details controls.
     details_pattern = re.compile(
         r"^(view details|"
         r"vehicle details|"
@@ -193,16 +398,6 @@ def find_vehicle_controls(
 
     controls.append(
         (
-            "Vehicle details button",
-            card.get_by_role(
-                "button",
-                name=details_pattern,
-            ),
-        )
-    )
-
-    controls.append(
-        (
             "Vehicle details text link",
             card.get_by_role(
                 "link",
@@ -211,52 +406,43 @@ def find_vehicle_controls(
         )
     )
 
-    # Strategy 3: Clickable vehicle card.
-    clickable_cards = card.locator(
-        '[role="link"][class*="vehicle" i], '
-        '[role="link"][aria-label*="vehicle" i], '
-        '[role="link"][aria-label*="details" i]'
-    )
-
     controls.append(
-        ("Clickable vehicle card", clickable_cards)
-    )
-
-    # Strategy 4: Conventional vehicle detail URLs.
-    conventional_links = card.locator(
-        'a[href*="/vehicle-details/" i], '
-        'a[href*="/vehicledetails/" i], '
-        'a[href*="/vdp/" i], '
-        'a[href*="/inventory/new-" i], '
-        'a[href*="/new/" i]'
-    )
-
-    controls.append(
-        ("Conventional vehicle URL", conventional_links)
-    )
-
-    # Include the container itself if it is a link.
-    if card.evaluate(
-        """element =>
-            element.matches('a[href], [role="link"]')
-        """
-    ):
-        controls.append(
-            ("Vehicle container link", card)
+        (
+            "Vehicle details button",
+            card.get_by_role(
+                "button",
+                name=details_pattern,
+            ),
         )
+    )
+
+    # Accessibility-based fallback.
+    explicit_links = card.locator(
+        'a[aria-label*="vehicle details" i], '
+        'a[aria-label*="view details" i], '
+        'a[title*="vehicle details" i]'
+    )
+
+    controls.append(
+        ("Explicit vehicle details link", explicit_links)
+    )
 
     return controls
 
+
+# ============================================================
+# 5. VEHICLE DETAILS INSPECTION
+# ============================================================
 
 def inspect_vehicle_details(
     page: Page,
     vin: str,
 ) -> dict:
-    """Collect evidence that the selected vehicle was opened."""
+    """Collect vehicle identity and destination evidence."""
 
     return page.evaluate(
         r"""
-        selectedVin => {
+        ({ selectedVin, inquirySource }) => {
 
             const visible = element => {
                 const rect = element.getBoundingClientRect();
@@ -270,6 +456,24 @@ def inspect_vehicle_details(
                 );
             };
 
+            const extractVins = text => {
+
+                const matches = (
+                    text || ""
+                ).toUpperCase().match(
+                    /\b[A-HJ-NPR-Z0-9]{17}\b/g
+                ) || [];
+
+                return [...new Set(
+                    matches.filter(
+                        vin =>
+                            /[A-Z]/.test(vin) &&
+                            /\d/.test(vin)
+                    )
+                )];
+            };
+
+            // Detect vehicle-specific dialogs.
             const dialogs = Array.from(
                 document.querySelectorAll(
                     '[role="dialog"], dialog[open]'
@@ -289,28 +493,27 @@ def inspect_vehicle_details(
 
             const text = root.innerText || "";
 
-            const vinMatches = text.match(
-                /\b[A-HJ-NPR-Z0-9]{17}\b/g
-            ) || [];
+            const visibleVins = extractVins(text);
 
-            const validVins = vinMatches.filter(
-                vin => /[A-Z]/.test(vin) && /\d/.test(vin)
+            // Separate primary vehicle information from
+            // common recommendation sections.
+            const recommendationPattern =
+                /(?:more new .{0,60} in stock|similar vehicles|related vehicles|you may also like|recommended vehicles|other vehicles you may like|recently viewed vehicles|other vehicles in stock)/i;
+
+            const primaryText = text.split(
+                recommendationPattern
+            )[0];
+
+            // Inspect the upper portion of the page where
+            // primary vehicle information normally appears.
+            const primarySection = primaryText.slice(
+                0,
+                3500
             );
 
-            const uniqueVins = new Set(validVins);
-
-            const selectedVinFound =
-                text.toUpperCase().includes(selectedVin) ||
-                window.location.href
-                    .toUpperCase()
-                    .includes(selectedVin) ||
-                Array.from(
-                    root.querySelectorAll("[data-vin]")
-                ).some(element =>
-                    visible(element) &&
-                    (element.getAttribute("data-vin") || "")
-                        .toUpperCase() === selectedVin
-                );
+            const primaryVins = extractVins(
+                primarySection
+            );
 
             const headings = Array.from(
                 root.querySelectorAll(
@@ -318,12 +521,46 @@ def inspect_vehicle_details(
                 )
             )
                 .filter(visible)
-                .map(element => element.innerText.trim())
-                .join(" ");
+                .map(element =>
+                    element.innerText.trim()
+                );
+
+            const primaryHeading = (
+                root.querySelector("h1")?.innerText ||
+                headings[0] ||
+                ""
+            ).trim();
+
+            const vehicleHeading =
+                /\b20\d{2}\b/.test(primaryHeading) &&
+                !/matching vehicles|search results|vehicles found/i.test(
+                    primaryHeading
+                );
+
+            const usedVehicle =
+                /\b(used|pre[- ]?owned|certified pre[- ]?owned|cpo)\b/i.test(
+                    primaryHeading
+                );
+
+            // Detect inventory listing pages.
+            const listingPage =
+                !vehicleDialog &&
+                (
+                    /\b\d+\s+(?:new\s+)?matching vehicles\b/i.test(
+                        primarySection
+                    ) ||
+                    /\bshowing all\s+\d+\s+vehicles\b/i.test(
+                        primarySection
+                    ) ||
+                    /\b\d+\s+vehicles found\b/i.test(
+                        primarySection
+                    )
+                );
 
             const detailSignals = [
                 /vehicle details/i,
                 /vehicle specifications/i,
+                /detailed specifications/i,
                 /vehicle overview/i,
                 /vehicle features/i,
                 /standard equipment/i,
@@ -333,15 +570,19 @@ def inspect_vehicle_details(
                 /interior color/i,
                 /drivetrain/i,
                 /fuel economy/i,
-                /transmission/i
+                /transmission/i,
+                /key highlights/i,
+                /dealer notes/i,
+                /window sticker/i
             ];
 
             const matchedSignals = detailSignals
-                .filter(pattern => pattern.test(text))
+                .filter(pattern =>
+                    pattern.test(primaryText)
+                )
                 .length;
 
-            const inquiryPattern =
-                /check availability|request information|contact dealer|get more information|ask a question|request more info|confirm availability|contact us|inquire now/i;
+            const inquiryPattern = new RegExp(inquirySource, "i");
 
             const inquiryControls = Array.from(
                 root.querySelectorAll(
@@ -350,46 +591,77 @@ def inspect_vehicle_details(
             )
                 .filter(visible)
                 .filter(element =>
-                    inquiryPattern.test(
-                        (element.innerText || "") + " " +
-                        (element.getAttribute("aria-label") || "")
-                    )
+                    !element.closest("footer")
                 )
                 .map(element =>
                     (
-                        element.innerText ||
                         element.getAttribute("aria-label") ||
+                        element.innerText ||
                         ""
                     ).trim()
+                )
+                .filter(label =>
+                    inquiryPattern.test(label)
                 );
 
             return {
-                selected_vin_found: selectedVinFound,
-                distinct_vins: uniqueVins.size,
+                selected_vin_found:
+                    visibleVins.includes(selectedVin),
+
+                visible_vins: visibleVins,
+
+                primary_vins: primaryVins,
+
+                distinct_vins: visibleVins.length,
+
                 detail_signals: matchedSignals,
+
                 vehicle_dialog: Boolean(vehicleDialog),
-                headings: headings.slice(0, 300),
-                inquiry_controls: inquiryControls.slice(0, 10),
-                form_count: root.querySelectorAll("form").length
+
+                vehicle_heading: vehicleHeading,
+
+                primary_heading: primaryHeading,
+
+                listing_page: listingPage,
+
+                used_vehicle: usedVehicle,
+
+                headings:
+                    headings.join(" ").slice(0, 300),
+
+                inquiry_controls:
+                    [...new Set(inquiryControls)],
+
+                form_count:
+                    root.querySelectorAll("form").length
             };
         }
         """,
-        vin,
+        {
+            "selectedVin": vin,
+            "inquirySource": INQUIRY_SOURCE,
+        },
     )
 
+
+# ============================================================
+# 6. VEHICLE DETAILS VERIFICATION
+# ============================================================
 
 def wait_for_vehicle_details(
     page: Page,
     vin: str,
     inventory_url: str,
 ) -> tuple[bool, dict]:
-    """Wait until the selected vehicle details are visible."""
+    """Wait for a verified vehicle details destination."""
 
     deadline = monotonic() + (
         VEHICLE_LOAD_TIMEOUT / 1000
     )
 
     evidence = {}
+
+    start_time = monotonic()
 
     while monotonic() < deadline:
 
@@ -399,32 +671,36 @@ def wait_for_vehicle_details(
                 vin,
             )
 
-            url_changed = page.url != inventory_url
-
-            selected_vin = evidence["selected_vin_found"]
-
-            single_vehicle = (
-                evidence["distinct_vins"] <= 1
+            verified, score, reasons = (
+                verify_vehicle_details(
+                    evidence=evidence,
+                    selected_vin=vin,
+                    inventory_url=inventory_url,
+                    current_url=page.url,
+                )
             )
 
-            detail_content = (
-                evidence["detail_signals"] >= 2
-                or len(evidence["inquiry_controls"]) >= 1
-            )
+            evidence["verification_score"] = score
+            evidence["verification_reasons"] = reasons
 
-            detail_destination = (
-                url_changed
-                or evidence["vehicle_dialog"]
-                or evidence["detail_signals"] >= 3
-            )
-
-            if (
-                selected_vin
-                and single_vehicle
-                and detail_content
-                and detail_destination
-            ):
+            if verified:
                 return True, evidence
+
+            elapsed = monotonic() - start_time
+
+            # Avoid waiting the full timeout when an
+            # inventory page clearly remains visible.
+            if (
+                elapsed >= 5
+                and page.url == inventory_url
+                and evidence.get("listing_page")
+                and not evidence.get("vehicle_dialog")
+            ):
+                logger.info(
+                    "Inventory page still visible after interaction"
+                )
+
+                return False, evidence
 
         except PlaywrightError:
 
@@ -435,6 +711,10 @@ def wait_for_vehicle_details(
 
     return False, evidence
 
+
+# ============================================================
+# 7. SCREENSHOT MANAGEMENT
+# ============================================================
 
 def save_vehicle_screenshot(
     page: Page,
@@ -474,6 +754,172 @@ def save_vehicle_screenshot(
         )
 
 
+# ============================================================
+# 8. VEHICLE VERIFICATION LOGGING
+# ============================================================
+
+def log_vehicle_verification(
+    page: Page,
+    evidence: dict,
+) -> None:
+    """Log the evidence behind a navigation decision."""
+
+    logger.info("=" * 65)
+    logger.info("VEHICLE DETAILS ANALYSIS")
+    logger.info("=" * 65)
+
+    logger.info(
+        "Final URL: %s",
+        page.url,
+    )
+
+    logger.info(
+        "Page title: %s",
+        page.title(),
+    )
+
+    logger.info(
+        "Primary heading: %s",
+        evidence.get("primary_heading"),
+    )
+
+    logger.info(
+        "Selected VIN found in text: %s",
+        evidence.get("selected_vin_found"),
+    )
+
+    logger.info(
+        "Primary VINs: %s",
+        evidence.get("primary_vins"),
+    )
+
+    logger.info(
+        "Distinct VINs: %s",
+        evidence.get("distinct_vins"),
+    )
+
+    logger.info(
+        "Vehicle detail signals: %s",
+        evidence.get("detail_signals"),
+    )
+
+    logger.info(
+        "Vehicle heading detected: %s",
+        evidence.get("vehicle_heading"),
+    )
+
+    logger.info(
+        "Inventory listing page: %s",
+        evidence.get("listing_page"),
+    )
+
+    logger.info(
+        "Vehicle dialog detected: %s",
+        evidence.get("vehicle_dialog"),
+    )
+
+    logger.info(
+        "Inquiry controls: %s",
+        evidence.get("inquiry_controls"),
+    )
+
+    logger.info(
+        "Forms detected: %s",
+        evidence.get("form_count"),
+    )
+
+    logger.info("-" * 65)
+    logger.info("VEHICLE VERIFICATION SCORE")
+    logger.info("-" * 65)
+
+    logger.info(
+        "Verification score: %s",
+        evidence.get("verification_score", 0),
+    )
+
+    for reason in evidence.get(
+        "verification_reasons",
+        [],
+    ):
+        logger.info(
+            "Verification evidence: %s",
+            reason,
+        )
+
+
+# ============================================================
+# 9. INVENTORY PAGE RESTORATION
+# ============================================================
+
+def restore_inventory(
+    page: Page,
+    inventory_url: str,
+    vin: str,
+) -> bool:
+    """Restore the inventory page for another attempt."""
+
+    try:
+        response = page.goto(
+            inventory_url,
+            wait_until="domcontentloaded",
+        )
+
+        if response is not None and not response.ok:
+            return False
+
+        try:
+            page.wait_for_function(
+                """
+                vin => {
+                    const text = (
+                        document.body?.innerText || ""
+                    ).toUpperCase();
+
+                    const links = Array.from(
+                        document.querySelectorAll("a[href]")
+                    );
+
+                    return (
+                        text.includes(vin) ||
+                        links.some(link =>
+                            link.href.toUpperCase().includes(vin)
+                        ) ||
+                        Array.from(
+                            document.querySelectorAll("[data-vin]")
+                        ).some(element =>
+                            (
+                                element.getAttribute("data-vin") || ""
+                            ).toUpperCase() === vin
+                        )
+                    );
+                }
+                """,
+                arg=vin,
+                timeout=10_000,
+            )
+
+        except PlaywrightTimeoutError:
+            logger.warning(
+                "Selected VIN was not detected after restoration"
+            )
+
+        dismiss_cookie_notice(page)
+
+        return True
+
+    except PlaywrightError as exc:
+        logger.warning(
+            "Inventory restoration failed: %s",
+            exc,
+        )
+
+        return False
+
+
+# ============================================================
+# 10. AUTOMATIC VEHICLE NAVIGATION
+# ============================================================
+
 def navigate_to_vehicle(
     page: Page,
     vehicles: list[dict],
@@ -500,15 +946,19 @@ def navigate_to_vehicle(
     eligible_vehicles = [
         vehicle
         for vehicle in vehicles
-        if not re.search(
-            r"\b(used|pre[- ]?owned|certified pre[- ]?owned|cpo)\b",
+        if vehicle.get("vin")
+        and not re.search(
+            r"\b(used|pre[- ]?owned|"
+            r"certified pre[- ]?owned|cpo)\b",
             vehicle.get("text", ""),
             re.IGNORECASE,
         )
     ]
 
     if not eligible_vehicles:
-        logger.error("No eligible vehicle candidates")
+        logger.error(
+            "No eligible vehicle candidates"
+        )
         return None
 
     for index, vehicle in enumerate(
@@ -516,44 +966,126 @@ def navigate_to_vehicle(
         start=1,
     ):
 
-        vin = vehicle["vin"]
+        vin = vehicle["vin"].upper().strip()
 
         logger.info("-" * 65)
         logger.info("Vehicle attempt: %d", index)
         logger.info("Selected VIN: %s", vin)
+
         logger.info(
             "Stock number: %s",
             vehicle.get("stock_number"),
         )
+
         logger.info(
             "Vehicle price: %s",
             vehicle.get("price"),
         )
 
         try:
-            # Restore inventory after a previous failed attempt.
+
             if index > 1:
 
-                page.goto(
+                restored = restore_inventory(
+                    page,
                     inventory_url,
-                    wait_until="domcontentloaded",
+                    vin,
+                )
+
+                if not restored:
+                    continue
+
+            # --------------------------------------------
+            # STRATEGY 1: DIRECT VIN-MATCHING URL
+            # --------------------------------------------
+
+            direct_urls = find_direct_vehicle_urls(
+                page,
+                vehicle,
+            )
+
+            if direct_urls:
+
+                direct_url = direct_urls[0]
+
+                logger.info(
+                    "Navigation strategy: Direct VIN URL"
+                )
+
+                logger.info(
+                    "Opening vehicle URL: %s",
+                    direct_url,
                 )
 
                 try:
-                    page.get_by_text(
-                        vin,
-                        exact=False,
-                    ).first.wait_for(
-                        state="visible",
-                        timeout=10_000,
+                    response = page.goto(
+                        direct_url,
+                        wait_until="domcontentloaded",
+                        timeout=VEHICLE_LOAD_TIMEOUT,
                     )
 
-                except PlaywrightTimeoutError:
+                    if response is None or not response.ok:
+                        logger.warning(
+                            "Direct vehicle URL returned "
+                            "an unsuccessful response"
+                        )
+
+                    else:
+
+                        valid, evidence = (
+                            wait_for_vehicle_details(
+                                page,
+                                vin,
+                                inventory_url,
+                            )
+                        )
+
+                        log_vehicle_verification(
+                            page,
+                            evidence,
+                        )
+
+                        save_vehicle_screenshot(
+                            page,
+                            f"vehicle_direct_{index}",
+                        )
+
+                        if valid:
+
+                            logger.info(
+                                "VEHICLE DETAILS SUCCESSFULLY OPENED"
+                            )
+
+                            logger.info(
+                                "Verified VIN: %s",
+                                vin,
+                            )
+
+                            return page, vehicle
+
+                        logger.warning(
+                            "Direct vehicle URL verification failed"
+                        )
+
+                except PlaywrightError as exc:
+
                     logger.warning(
-                        "VIN text did not become visible"
+                        "Direct vehicle navigation failed: %s",
+                        exc,
                     )
 
-                dismiss_cookie_notice(page)
+                restored = restore_inventory(
+                    page,
+                    inventory_url,
+                    vin,
+                )
+
+                if not restored:
+                    continue
+
+            # --------------------------------------------
+            # STRATEGY 2: VEHICLE CARD INTERACTION
+            # --------------------------------------------
 
             card = locate_vehicle_card(
                 page,
@@ -569,15 +1101,22 @@ def navigate_to_vehicle(
 
             controls = find_vehicle_controls(card)
 
+            actionable_control_found = False
+
             for strategy, matches in controls:
 
-                if matches.count() == 0:
+                visible_controls = [
+                    control
+                    for control in matches.all()
+                    if control.is_visible()
+                ]
+
+                if not visible_controls:
                     continue
 
-                control = matches.first
+                control = visible_controls[0]
 
-                if not control.is_visible():
-                    continue
+                actionable_control_found = True
 
                 logger.info(
                     "Navigation strategy: %s",
@@ -604,7 +1143,6 @@ def navigate_to_vehicle(
                     "Vehicle control clicked"
                 )
 
-                # Allow a newly opened browser tab to appear.
                 page.wait_for_timeout(750)
 
                 new_pages = [
@@ -630,53 +1168,9 @@ def navigate_to_vehicle(
                     inventory_url,
                 )
 
-                logger.info("-" * 65)
-                logger.info("VEHICLE DETAILS ANALYSIS")
-                logger.info("-" * 65)
-
-                logger.info(
-                    "Final URL: %s",
-                    target_page.url,
-                )
-
-                logger.info(
-                    "Page title: %s",
-                    target_page.title(),
-                )
-
-                logger.info(
-                    "Selected VIN found: %s",
-                    evidence.get("selected_vin_found"),
-                )
-
-                logger.info(
-                    "Distinct VINs: %s",
-                    evidence.get("distinct_vins"),
-                )
-
-                logger.info(
-                    "Vehicle detail signals: %s",
-                    evidence.get("detail_signals"),
-                )
-
-                logger.info(
-                    "Vehicle dialog detected: %s",
-                    evidence.get("vehicle_dialog"),
-                )
-
-                logger.info(
-                    "Page headings: %s",
-                    evidence.get("headings"),
-                )
-
-                logger.info(
-                    "Inquiry controls: %s",
-                    evidence.get("inquiry_controls"),
-                )
-
-                logger.info(
-                    "Forms detected: %s",
-                    evidence.get("form_count"),
+                log_vehicle_verification(
+                    target_page,
+                    evidence,
                 )
 
                 save_vehicle_screenshot(
@@ -687,17 +1181,21 @@ def navigate_to_vehicle(
                 if valid:
 
                     logger.info("=" * 65)
+
                     logger.info(
                         "VEHICLE DETAILS SUCCESSFULLY OPENED"
                     )
+
                     logger.info(
                         "Verified VIN: %s",
                         vin,
                     )
+
                     logger.info(
                         "Vehicle URL: %s",
                         target_page.url,
                     )
+
                     logger.info("=" * 65)
 
                     return target_page, vehicle
@@ -709,13 +1207,17 @@ def navigate_to_vehicle(
                 if target_page != page:
                     target_page.close()
 
-                # A navigation or dialog may have changed
-                # the current page structure.
                 if (
                     page.url != inventory_url
                     or evidence.get("vehicle_dialog")
                 ):
                     break
+
+            if not actionable_control_found:
+                logger.warning(
+                    "No matching visible vehicle navigation "
+                    "controls were found"
+                )
 
         except PlaywrightError as exc:
 
