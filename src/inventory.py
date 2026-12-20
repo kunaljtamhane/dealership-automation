@@ -2,6 +2,7 @@ import logging
 import re
 
 from datetime import datetime
+from time import monotonic
 
 from urllib.parse import (
     urlparse,
@@ -25,10 +26,15 @@ from src.config import (
 )
 
 from src.homepage import dismiss_popups
+from src.conditions import classify_inventory_condition
 
 
 logger = logging.getLogger("dealership_automation")
 
+
+# ============================================================
+# 1. TEXT NORMALIZATION
+# ============================================================
 
 def normalize_text(value: str) -> str:
     """Normalize text for consistent keyword matching."""
@@ -39,6 +45,10 @@ def normalize_text(value: str) -> str:
 
     return " ".join(value.split())
 
+
+# ============================================================
+# 2. INVENTORY LINK SCORING
+# ============================================================
 
 def score_inventory_link(link: dict) -> tuple[int, list[str]]:
     """Calculate inventory relevance and explain the score."""
@@ -148,7 +158,7 @@ def score_inventory_link(link: dict) -> tuple[int, list[str]]:
         score -= 80
         reasons.append("Service related -80")
 
-    # Penalize promotions.
+    # Penalize promotional pages.
     if re.search(
         r"\b(specials?|offers?|incentives?|"
         r"rebates?|coupons?)\b",
@@ -200,6 +210,10 @@ def score_inventory_link(link: dict) -> tuple[int, list[str]]:
     return score, reasons
 
 
+# ============================================================
+# 3. INVENTORY CANDIDATE RANKING
+# ============================================================
+
 def rank_inventory_links(links: list[dict]) -> list[dict]:
     """Score and rank potential new inventory links."""
 
@@ -234,6 +248,10 @@ def rank_inventory_links(links: list[dict]) -> list[dict]:
 
     return candidates[:MAX_INVENTORY_CANDIDATES]
 
+
+# ============================================================
+# 4. INVENTORY CANDIDATE DIAGNOSTICS
+# ============================================================
 
 def display_inventory_candidates(
     candidates: list[dict],
@@ -278,6 +296,11 @@ def display_inventory_candidates(
     )
 
     logger.info("=" * 65)
+
+
+# ============================================================
+# 5. INVENTORY PAGE INSPECTION
+# ============================================================
 
 def inspect_inventory(page: Page) -> dict:
     """Collect visible evidence of individual vehicle inventory."""
@@ -373,7 +396,7 @@ def inspect_inventory(page: Page) -> dict:
                 /\b[A-HJ-NPR-Z0-9]{17}\b/g
             ) || [];
 
-            // Detect VINs stored in vehicle attributes.
+            // Detect VINs stored in HTML attributes.
             const attributeVins = Array.from(
                 root.querySelectorAll("[data-vin]")
             )
@@ -463,6 +486,10 @@ def inspect_inventory(page: Page) -> dict:
     )
 
 
+# ============================================================
+# 6. INDIVIDUAL INVENTORY VERIFICATION
+# ============================================================
+
 def is_valid_inventory(evidence: dict) -> bool:
     """Verify the presence of individual vehicle listings."""
 
@@ -523,10 +550,12 @@ def is_valid_inventory(evidence: dict) -> bool:
     return False
 
 
+# ============================================================
+# 7. DYNAMIC INVENTORY LOADING
+# ============================================================
+
 def wait_for_inventory(page: Page) -> dict:
     """Wait for dynamically rendered vehicle listings."""
-
-    from time import monotonic
 
     start_time = monotonic()
 
@@ -544,8 +573,8 @@ def wait_for_inventory(page: Page) -> dict:
 
         elapsed = monotonic() - start_time
 
-        # Allow time for dynamic content to render
-        # before identifying model selection pages.
+        # Allow dynamic content to render before
+        # identifying model selection pages.
         if (
             evidence["model_selection_page"]
             and elapsed >= 5
@@ -571,6 +600,10 @@ def wait_for_inventory(page: Page) -> dict:
 
     return evidence
 
+
+# ============================================================
+# 8. AUTOMATIC INVENTORY NAVIGATION AND VERIFICATION
+# ============================================================
 
 def navigate_to_inventory(
     page: Page,
@@ -657,7 +690,7 @@ def navigate_to_inventory(
                 "Waiting for vehicle listings"
             )
 
-            evidence = wait_for_inventory(page)
+            wait_for_inventory(page)
 
             # Check for delayed cookie notices and popups.
             dismiss_popups(page)
@@ -752,53 +785,43 @@ def navigate_to_inventory(
                     exc,
                 )
 
-            # Check the final destination URL.
-            parsed = urlparse(page.url)
+            # ------------------------------------------------
+            # IMPROVEMENT 1: MULTI-SIGNAL CONDITION CLASSIFIER
+            # ------------------------------------------------
 
-            final_path = normalize_text(parsed.path)
-
-            query = parse_qs(parsed.query.lower())
-
-            condition_keys = {
-                "type",
-                "condition",
-                "vehiclecondition",
-                "vehicletype",
-                "inventorytype",
-                "status",
-            }
-
-            conditions = {
-                normalize_text(value)
-                for key, values in query.items()
-                if key in condition_keys
-                for value in values
-            }
-
-            # Reject used and certified inventory.
-            used_destination = bool(
-                re.search(
-                    r"\b(used|preowned|pre owned|cpo)\b",
-                    final_path,
-                )
-                or conditions.intersection(
-                    {
-                        "used",
-                        "preowned",
-                        "pre owned",
-                        "cpo",
-                        "certified",
-                    }
+            condition, condition_reasons = (
+                classify_inventory_condition(
+                    url=page.url,
+                    link_text=candidate.get("text", ""),
+                    headings=evidence.get("headings", ""),
+                    new_vehicle_signal=evidence.get(
+                        "new_vehicle_signal",
+                        False,
+                    ),
                 )
             )
 
-            # Determine whether the destination
-            # represents new vehicle inventory.
-            new_destination = bool(
-                evidence["new_vehicle_signal"]
-                or re.search(r"\bnew\b", final_path)
-                or "new" in conditions
+            logger.info("-" * 65)
+            logger.info("INVENTORY CONDITION ANALYSIS")
+            logger.info("-" * 65)
+
+            logger.info(
+                "Detected inventory condition: %s",
+                condition.upper(),
             )
+
+            for reason in condition_reasons:
+                logger.info(
+                    "Condition evidence: %s",
+                    reason,
+                )
+
+            new_destination = condition == "new"
+
+            used_destination = condition in {
+                "used",
+                "mixed",
+            }
 
             # Reject model selection pages without
             # identifiable individual vehicles.
@@ -825,10 +848,20 @@ def navigate_to_inventory(
 
                 continue
 
-            # Reject used inventory destinations.
+            # Reject used or mixed inventory destinations.
             if used_destination:
                 logger.warning(
-                    "Used inventory destination detected"
+                    "Rejected inventory condition: %s",
+                    condition,
+                )
+
+                continue
+
+            # Reject destinations with insufficient
+            # evidence of new vehicle inventory.
+            if condition == "unknown":
+                logger.warning(
+                    "Unable to determine inventory condition"
                 )
 
                 continue
@@ -846,6 +879,11 @@ def navigate_to_inventory(
                 logger.info(
                     "Successful candidate: %d",
                     index,
+                )
+
+                logger.info(
+                    "Inventory condition: %s",
+                    condition.upper(),
                 )
 
                 logger.info(
