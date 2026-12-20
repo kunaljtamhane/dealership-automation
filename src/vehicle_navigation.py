@@ -31,6 +31,7 @@ from src.vehicle_availability import (
     rank_available_vehicles,
 )
 from src.inquiry_patterns import INQUIRY_SOURCE
+from src.structured_availability import read_signals, summarize
 
 
 logger = logging.getLogger("dealership_automation")
@@ -937,19 +938,25 @@ def restore_inventory(
 # 10. AUTOMATIC VEHICLE NAVIGATION
 # ============================================================
 
-def accept_vehicle_availability(vehicle: dict, evidence: dict) -> bool:
+def accept_vehicle_availability(vehicle: dict, evidence: dict, page: Page | None = None) -> bool:
     """Recheck the verified vehicle before handing it to form discovery."""
     detail = classify_vehicle_availability(evidence.get("availability_text", ""))
     card = vehicle.get("availability", UNKNOWN)
     logger.info("VIN %s | Card: %s | Details: %s", vehicle["vin"], card, detail)
-    if UNAVAILABLE in (card, detail):
+    signals = read_signals(page, vehicle["vin"])
+    status, source, confidence = summarize(card, detail, signals)
+    logger.info(
+        "Availability VIN %s | Result %s | Source %s | Confidence %s | JSON_LD %s | HTML %s",
+        vehicle["vin"], status, source, confidence,
+        "+".join(sorted(signals.get("JSON_LD", []))) or "NONE",
+        "+".join(sorted(signals.get("HTML", []))) or "NONE",
+    )
+    if status == UNAVAILABLE:
         logger.info("Skipping unavailable vehicle: %s", vehicle["vin"])
         return False
 
-    # Only update the ranked copy. Missing detail status is not confirmation.
-    vehicle["detail_availability"] = detail
-    if detail != UNKNOWN:
-        vehicle["availability"] = detail
+    vehicle.update(detail_availability=detail, availability=status,
+                   availability_source=source, availability_confidence=confidence)
     return True
 
 
@@ -1087,7 +1094,7 @@ def navigate_to_vehicle(
                         )
 
                         if valid:
-                            if not accept_vehicle_availability(vehicle, evidence):
+                            if not accept_vehicle_availability(vehicle, evidence, page):
                                 continue
 
                             logger.info(
@@ -1217,7 +1224,7 @@ def navigate_to_vehicle(
                 )
 
                 if valid:
-                    if not accept_vehicle_availability(vehicle, evidence):
+                    if not accept_vehicle_availability(vehicle, evidence, target_page):
                         if target_page != page:
                             target_page.close()
                         break

@@ -123,7 +123,7 @@ def discover_from_detail_links(page: Page) -> tuple[Page, dict] | None:
                 vin = verified_identity(candidate, evidence, inventory_url, page.url)
                 if vin:
                     vehicle = dict(candidate, vin=vin)
-                    if not accept_vehicle_availability(vehicle, evidence):
+                    if not accept_vehicle_availability(vehicle, evidence, page):
                         break
                     log_vehicle_verification(page, evidence)
                     save_vehicle_screenshot(page, f"vehicle_detail_link_{index}")

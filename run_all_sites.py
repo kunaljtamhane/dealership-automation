@@ -166,6 +166,7 @@ def review_details(text, outcome):
 
 def parse_log(text, code):
     info, problems, detail = {}, [], {}
+    summaries = {}
     report = None
     for line in text.splitlines():
         match = LOG_LINE.match(line)
@@ -182,6 +183,12 @@ def parse_log(text, code):
         info[key] = value
         if report is not None:
             report[key] = value
+        summary = re.fullmatch(
+            r"Availability VIN (\w+) \| Result (\w+) \| Source ([A-Z_+]+) "
+            r"\| Confidence (\w+) \| JSON_LD ([A-Z_+]+) \| HTML ([A-Z_+]+)", message
+        )
+        if summary:
+            summaries[summary[1]] = summary.groups()[1:]
         vin_match = re.fullmatch(
             r"VIN (\w+) \| Card: (\w+) \| Details: (\w+)", message
         )
@@ -193,6 +200,10 @@ def parse_log(text, code):
     vin = info.get("Selected vehicle VIN", "")
     card, details = detail.get(vin, ("", ""))
     availability, source = resolve_availability(card, details)
+    confidence = {"BOTH": "CORROBORATED", "CARD": "SINGLE", "DETAIL": "SINGLE"}.get(source, source)
+    json_ld = html = ""
+    if vin in summaries:
+        availability, source, confidence, json_ld, html = summaries[vin]
     status = report.get("Final readiness", "")
     expected = {"READY": 0, "REVIEW_REQUIRED": 2, "NOT_READY": 1}
     reason = ""
@@ -241,6 +252,8 @@ def parse_log(text, code):
         "outcome": outcome, "exit_code": code, "reason": reason,
         "vin": vin, "card_status": card, "detail_status": details,
         "availability": availability, "availability_source": source,
+        "availability_confidence": confidence,
+        "json_ld_status": json_ld, "html_status": html,
         "excluded": info.get("Unavailable vehicles excluded", ""),
         "inquiry": info.get("Selected inquiry control", ""),
         "form_heading": info.get("Form heading", ""),
@@ -324,6 +337,8 @@ def main():
                      if data['availability'] else "not evaluated")
             print(f"  {data['outcome']} | {data['verified'] or '-'}/{data['mapped'] or '-'} "
                   f"verified | {stock} | {seconds}s", flush=True)
+            if data["availability_confidence"] == "CONFLICT":
+                print("  Conflicting availability evidence. Check vehicle status manually.", flush=True)
             if data["captcha_detected"] == "True":
                 print("  Human verification indicator detected", flush=True)
             if data["outcome"] == "REVIEW_REQUIRED":
