@@ -30,6 +30,7 @@ UNAVAILABLE_PATTERNS = (
     r"\bdeposit\s+received\b",
     r"\bcontact\s+dealer\s+to\s+find\s+similar[-\s]+vehicles\b",
     r"\bthis\s+vehicle\s+may\s+already\s+be\s+sold\b",
+    r"\bnot (?:currently )?(?:on[- ](?:the )?lot|on[- ]site|available|at (?:the )?dealership)\b",
     r"(?m)^\s*(?:sold|reserved|unavailable)\s*$",
 )
 
@@ -48,6 +49,8 @@ IN_TRANSIT_PATTERNS = (
 
 
 AVAILABLE_PATTERNS = (
+    # A standalone location badge, not general dealership copy.
+    r"(?m)^[ \t]*(?:location[ \t]*:[ \t]*(?:\r?\n[ \t]*)?)?at (?:the )?dealership[ \t]*\r?$",
     r"\bin[-\s]+stock\b",
     r"\bavailable\s+today\b",
     r"\bavailable\s+now\b",

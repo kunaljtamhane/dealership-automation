@@ -97,6 +97,23 @@ def run_site(project, url, log, args):
 LOG_LINE = re.compile(r"^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d \| (\w+) \| (.*)$")
 
 
+def resolve_availability(card, detail):
+    """Combine signals for one selected VIN without changing form readiness."""
+    known = {"AVAILABLE", "IN_TRANSIT", "UNAVAILABLE"}
+    if not card and not detail:
+        return "", "NOT_EVALUATED"
+    if card in known and detail in known:
+        if card == detail:
+            return card, "BOTH"
+        # Never report a conflicting vehicle as on the lot.
+        return ("UNAVAILABLE" if "UNAVAILABLE" in (card, detail) else "UNKNOWN"), "CONFLICT"
+    if detail in known:
+        return detail, "DETAIL"
+    if card in known:
+        return card, "CARD"
+    return "UNKNOWN", "NONE"
+
+
 def parse_log(text, code):
     info, problems, detail = {}, [], {}
     report = None
@@ -125,6 +142,7 @@ def parse_log(text, code):
     report = report or {}
     vin = info.get("Selected vehicle VIN", "")
     card, details = detail.get(vin, ("", ""))
+    availability, source = resolve_availability(card, details)
     status = report.get("Final readiness", "")
     expected = {"READY": 0, "REVIEW_REQUIRED": 2, "NOT_READY": 1}
     reason = ""
@@ -171,6 +189,7 @@ def parse_log(text, code):
         "stage": stage, "homepage_http": info.get("HTTP status", ""),
         "outcome": outcome, "exit_code": code, "reason": reason,
         "vin": vin, "card_status": card, "detail_status": details,
+        "availability": availability, "availability_source": source,
         "excluded": info.get("Unavailable vehicles excluded", ""),
         "inquiry": info.get("Selected inquiry control", ""),
         "form_heading": info.get("Form heading", ""),
@@ -250,8 +269,10 @@ def main():
             seconds = round(time.monotonic() - start, 1)
             rows.append(dict(mode="headed" if args.headed else "headless", dealer=SITES[key], url=url, seconds=seconds, log=log.name, **data))
             save_reports(folder, rows)
+            stock = (f"{data['availability']} ({data['availability_source']})"
+                     if data['availability'] else "not evaluated")
             print(f"  {data['outcome']} | {data['verified'] or '-'}/{data['mapped'] or '-'} "
-                  f"verified | {data['detail_status'] or 'no detail status'} | {seconds}s", flush=True)
+                  f"verified | {stock} | {seconds}s", flush=True)
             if data["outcome"] != "READY":
                 print(" ", data["reason"], data["diagnostics"][:300], flush=True)
     except KeyboardInterrupt:
@@ -260,6 +281,11 @@ def main():
     counts = Counter(row["outcome"] for row in rows)
     print(" | ".join(f"{key}: {counts[key]}" for key in
                      ("READY", "REVIEW_REQUIRED", "NOT_READY", "HTTP_403", "FAILED", "TIMEOUT")))
+    availability_counts = Counter(row["availability"] or "NOT_EVALUATED" for row in rows)
+    print("Vehicle availability | " + " | ".join(
+        f"{key}: {availability_counts[key]}" for key in
+        ("AVAILABLE", "IN_TRANSIT", "UNAVAILABLE", "UNKNOWN", "NOT_EVALUATED")
+    ))
     print(f"Report: {folder / 'results.csv'}")
     if counts["HTTP_403"] or counts["FAILED"] or counts["TIMEOUT"] or counts["NOT_READY"]:
         return 1

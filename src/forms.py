@@ -594,6 +594,51 @@ def score_inquiry_form(form: dict) -> int:
     return score
 
 
+def _missing_required_flags(form: dict) -> bool:
+    fields = [f for f in form["fields"] if not f.get("disabled")]
+    if any(f.get("required") for f in fields):
+        return False
+    choices = any(f["type"] in ("checkbox", "radio") for f in fields)
+    starred = sum(
+        bool(re.search(r"^\s*\*|\*\s*:?\s*$", f.get("label", "")))
+        for f in fields if f["type"] not in ("checkbox", "radio")
+    )
+    return choices and starred >= 2
+
+
+def _recheck_required_flags(page: Page, form: dict) -> dict | None:
+    """Recheck contradictory metadata only. Never infer or select consent."""
+    if not _missing_required_flags(form):
+        return form
+
+    def identity(group):
+        return (
+            group["frame_index"], group["frame_url"], group["container_id"],
+            group["container_tag"],
+            tuple((f["tag"], f["type"], f["id"], f["name"]) for f in group["fields"]),
+        )
+
+    logger.info("Starred fields have no required flags. Rechecking form")
+    key = identity(form)
+    for _ in range(8):
+        page.wait_for_timeout(250)
+        matches = [group for group in inspect_form_fields(page) if identity(group) == key]
+        if len(matches) != 1:
+            logger.warning("Original inquiry form changed or became ambiguous")
+            return None
+        form = matches[0]
+        form["score"] = score_inquiry_form(form)
+        if form["score"] < 55:
+            return None
+
+    # Sites may update contact and consent fields in separate render cycles.
+    if any(f["required"] and not f["disabled"] for f in form["fields"]):
+        logger.info("Required flags detected during recheck")
+        return form
+    form["required_flags_uncertain"] = True
+    return form
+
+
 def wait_for_inquiry_form(
     page: Page,
 ) -> dict | None:
@@ -617,7 +662,7 @@ def wait_for_inquiry_form(
         )
 
         if forms and forms[0]["score"] >= 55:
-            return forms[0]
+            return _recheck_required_flags(page, forms[0])
 
         page.wait_for_timeout(500)
 
@@ -867,7 +912,9 @@ def discover_inquiry_form(
 
     if existing_forms and existing_forms[0]["score"] >= 55:
 
-        form = existing_forms[0]
+        form = _recheck_required_flags(page, existing_forms[0])
+        if form is None:
+            return None
 
         logger.info(
             "Existing inquiry form detected"

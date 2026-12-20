@@ -97,6 +97,10 @@ def validate_form_readiness(
     errors = []
     warnings = []
     validated = []
+    if form.get("required_flags_uncertain"):
+        warnings.append(
+            "Starred labels without required flags. Review selection requirements manually"
+        )
 
     if not mapping["mapped"]:
         errors.append("No mapped fields available")
