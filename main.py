@@ -28,6 +28,11 @@ from src.vehicle_navigation import navigate_to_vehicle
 
 from src.forms import discover_inquiry_form
 
+from src.field_mapping import (
+    map_form_fields,
+    display_mapping_diagnostics,
+)
+
 logger = setup_logger()
 
 
@@ -240,6 +245,30 @@ def run(url: str, headless: bool = False) -> int:
 
             logger.info(
                 "Inquiry form discovery completed successfully"
+            )
+            
+            # Phase 6.1: Intelligent field mapping
+            logger.info(
+                "Starting inquiry form field mapping"
+            )
+
+            mapping = map_form_fields(inquiry_form)
+
+            display_mapping_diagnostics(mapping)
+
+            if not mapping["mapped"]:
+                logger.error(
+                    "Unable to map any inquiry form fields"
+                )
+                return 1
+
+            if mapping["ambiguous"]:
+                logger.warning(
+                    "Ambiguous field mappings detected"
+                )
+
+            logger.info(
+                "Field mapping completed successfully"
             )
 
             logger.info(
