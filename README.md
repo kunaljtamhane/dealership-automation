@@ -1,108 +1,145 @@
-# Dealership automation
+# Dealership Automation
 
-Give the Python CLI a dealership homepage. It discovers new inventory, opens a VIN-matched vehicle details page and looks for an inquiry form. The submission command uses **Test Lead** and reports whether a new confirmation appeared. The 22-site list is only for offline regression testing.
+A Python and Playwright command-line tool that starts with a dealership homepage, finds new vehicles, opens a matching vehicle detail page and locates its inquiry form. With `--submit`, it sends a **Test Lead** inquiry and reports whether the site displayed a fresh confirmation.
 
-## Setup
+Supply your own homepage URLs. The tool discovers inventory and vehicle links during each run. The bundled 22 dealerships are an optional regression set.
 
-Run these commands from the project root on macOS. The development environment used Python 3.14 and Chromium. Reuse an existing virtual environment by starting with the activation command.
+[Quick start](#quick-start) · [Run an assessment](#run-an-assessment) · [How it works](#how-it-works) · [Results](#results) · [Limitations](#limitations)
+
+## Quick start
+
+### Setup
+
+From the repository root, install the dependencies and Chromium. Development and testing used Python 3.14 on macOS.
 
 ```sh
 python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install -r requirements.txt
 python -m playwright install chromium
-python -m pytest tests/ -q
 ```
 
-## Phase 7 submission
-
-After [setup](#setup), use one of these commands on authorized test targets. Replace the example URL or create a text file with one homepage per line.
+### Try the full workflow locally
 
 ```sh
+python tests/local_evaluation.py
+```
+
+This starts ten temporary local dealership sites and runs the actual submission CLI against them. The test checks for **ten confirmations and exactly one POST per site**. It covers variations such as an embedded form, a modal and a single full-name field. No external dealership receives an inquiry.
+
+Run the automated test suite separately with `python -m pytest tests/ -q`.
+
+## Run an assessment
+
+### Inspect or preview one site
+
+Replace `https://dealer.example/` with a dealership homepage. The first command discovers and maps fields. The second also fills and validates an offline copy of the form. Both visit the public site and can open inquiry widgets.
+
+```sh
+python main.py https://dealer.example/
+python main.py https://dealer.example/ --preview-fill
+```
+
+### Submit to an authorized site
+
+**The following commands send real inquiries.** Choose one command for your evaluation. For a batch, create `homepages.txt` with one homepage per line and a distinct host for each dealership. No site-specific configuration or interactive prompts are needed.
+
+```sh
+# One homepage
 python main.py https://dealer.example/ --submit
+
+# A list of homepages
 python evaluate_sites.py --file homepages.txt --submit
 ```
 
-**The submit flag sends a real inquiry.** No interaction is needed after launch. Without the flag, single-site inspection stops at mapping and `--preview-fill` fills a separate offline copy. Discovery in all modes visits the supplied site and may open a chat widget.
+The [test profile](src/customer.py) uses **Test Lead**, `test.lead@example.com`, phone `3125550142` and ZIP `60540`. The message identifies the inquiry as an automated test and requests no follow-up.
 
-Only `CONFIRMED` counts toward the recruiter’s 7/10 target. A preview marked `READY` says nothing about whether a dealer received a submission. See the [Phase 7 guide](docs/phase-7.md) for the test identity, retry rules, evidence, limitations and reproducible local trial.
+Chromium runs visibly by default. Add `--headless` to hide it. Both batch runners accept `--timeout` in seconds per site, with a default of 240.
 
-## Verification summary
+### Read the submission result
 
-**550 tests passed.** Run `python tests/local_evaluation.py` for the complete local workflow. All ten synthetic sites confirmed exactly one inquiry each.
+Single-site submission prints a final `RESULT` JSON line. The batch writes `logs/evaluation_*/results.json` after each site, along with numbered logs. Check the status and reason for each homepage.
 
-The [final public-site checks](docs/assessment-results.md) produced 8/10 and 7/10 ready offline previews. Five and seven sites respectively passed the additional form control check. No public inquiries were sent in these runs. Live confirmation rates remain unmeasured.
+| Status | Interpretation |
+|---|---|
+| `CONFIRMED` | A new visible receipt matched after the submit click. |
+| `UNCONFIRMED` | The page reported an error or delivery remains uncertain. |
+| `BLOCKED` | A safeguard stopped the action, such as a required consent decision or a previous attempt. |
+| `NOT_ATTEMPTED` | Discovery or another prerequisite failed before submission. |
+| `TIMEOUT` or `FAILED` | The process exceeded its limit or returned no consistent report. Check logs before considering another attempt. |
 
-## Inspection and offline regression
+**Only `CONFIRMED` counts.** All supplied URLs stay in the denominator. For ten sites, the batch exits successfully at seven or more confirmations. Other batch sizes require every site to confirm. A visible receipt records the website’s response. CRM delivery is outside the scope of this check.
 
-To test arbitrary URLs without sending inquiries, put one homepage per line in a text file. The preview runner defaults to a visible browser and uses the same discovery code as the submission command. Both require a vehicle detail page and use the Test Lead identity. Only inspection mode can fall back to a form on the inventory card. When a verified vehicle lacks an inquiry form, the tool can try up to two other distinct listings from that inventory before entering any data.
+## How it works
+
+| Phase | What happens | Implementation |
+|---|---|---|
+| 1 · Browser setup | Validate the homepage URL, start Chromium and initialize logging. | [Entry point](main.py), [browser](src/browser.py), [logger](utils/logger.py) |
+| 2 · Homepage discovery | Collect navigation links and rank likely new-inventory routes. | [Homepage](src/homepage.py), [route selection](src/inventory_routes.py) |
+| 3 · Inventory verification | Open candidates, distinguish new from used inventory and check for individual listings. | [Inventory](src/inventory.py), [condition detection](src/conditions.py), [listing extraction](src/listing_dom.py) |
+| 4 · Vehicle selection | Select a listing and verify the vehicle identification number (VIN) and detail content. | [Discovery](src/detail_discovery.py), [navigation](src/vehicle_navigation.py), [verification](src/vehicle_verification.py) |
+| 5 · Inquiry discovery | Find a vehicle-specific form or open a matching control. Inspect supported dialogs and frames. | [Forms](src/forms.py), [inquiry patterns](src/inquiry_patterns.py) |
+| 6 · Mapping and validation | Map fields to the test profile, verify values and flag uncertain requirements. Evaluate availability separately. | [Field mapping](src/field_mapping.py), [validation](src/form_validation.py), [availability](src/vehicle_availability.py) |
+| 7 · Submission and reporting | Recheck the live form, record an attempt, click once and look for fresh receipt text. | [Submission](src/submission.py), [batch evaluation](evaluate_sites.py) |
+
+When a verified vehicle lacks an inquiry form, the tool can try up to two other distinct listings before entering data. After verifying a detail page, inspection and offline preview can also look for a form on the matching inventory card. Live submission requires the vehicle detail flow. This difference can affect how many previews qualify for submission.
+
+### Phase 6 milestones
+
+| Version | Capability |
+|---|---|
+| 6.1–6.3 | Field mapping, [offline form reconstruction](src/form_preview.py), [filling](src/form_filling.py) and browser validation. |
+| 6.4–6.5 | Vehicle availability, 22-site regression testing and recovery from missing inventory links or delayed controls. |
+| 6.6–6.7 | Availability evidence reporting, dynamic required-field detection and manual review reasons. |
+| 6.8 | [VIN-matched structured data](src/structured_availability.py) and conflict reporting. See the [22-site baseline](docs/phase-6-8.md). |
+
+### Phase 7 guides
+
+- [Submission and receipt detection](docs/phase-7.md) covers eligibility, duplicate protection and result codes.
+- [7.1 · Offline batch review](docs/phase-7-1.md) explains the HTML review queue.
+- [7.2 · Ten-site retest](docs/phase-7-2.md) records preview outcomes and remaining blockers.
+- [7.3 · Discovery recovery](docs/phase-7-3.md) covers dynamic inventory, alternate listings, phone formatting and follow-up tests.
+
+## Results
+
+The [December 20, 2026 evaluation](docs/assessment-results.md) includes the individual homepage results and reasons for blocked checks.
+
+| Test | Recorded outcome |
+|---|---|
+| Automated suite | 550 tests passed |
+| Local end-to-end submission | 10/10 synthetic sites confirmed, one POST each |
+| Original ten public sites | 8/10 offline previews ready, 5/10 submission prechecks passed |
+| Second ten public sites | 7/10 offline previews ready, 7/10 submission prechecks passed |
+
+**The live confirmation rate remains unmeasured.** The public-site runs used offline copies for filling. A passing precheck means the tool could locate the required controls at inspection time. The server may still reject a submission.
+
+## Offline batch testing
+
+Use [the preview runner](run_all_sites.py) with your own file or the bundled regression set. Choose a run, then generate the [review queue](review_batch.py) for the latest batch.
 
 ```sh
-python run_all_sites.py --file homepages.txt --list
 python run_all_sites.py --file homepages.txt
-```
-
-List configured dealer IDs without opening a browser.
-
-```sh
 python run_all_sites.py --list
-```
-
-Inspect one dealer. The first command stops after mapping. The second validates an offline preview.
-
-```sh
-python main.py https://www.billjacobsbmw.com/
-python main.py https://www.billjacobsbmw.com/ --preview-fill
-```
-
-Run a small batch, then all 22 configured sites.
-
-```sh
 python run_all_sites.py --only valleyhonda napervillemazda
 python run_all_sites.py
+python review_batch.py
 ```
 
-The batch runner invokes one subprocess per dealership with `--preview-fill`. It displays Chromium by default. Add `--headless` for background operation or `--timeout 300` to change the per-dealer limit from 240 to 300 seconds. Keep the same mode when comparing runs. Use `--project PATH` to point the runner to another project root with a compatible CLI.
+Each `logs/batch_*/` directory contains incremental CSV and JSON results and per-site logs. The review command creates `review_queue.html`. Pass a specific batch directory to review an older run.
 
-## Reading offline preview results
-
-Use `python review_batch.py logs/batch_NAME` with a saved preview directory to generate a local HTML review queue. The `submission_precheck` column records a read-only check of the live form, including the candidate submit button. A blank value means the check did not run. A reason describes a blocker. `PASSED` means the controls could be located at inspection time. Only a new site receipt during an authorized submission can produce `CONFIRMED`.
-
-Run `python tests/local_evaluation.py` to exercise submission against ten temporary local fixtures. The harness requires a confirmation and exactly one POST from each fixture.
-
-Open the report path printed by the runner. Each `logs/batch_*/` folder contains per-dealer logs and incremental `results.csv` and `results.json` files. The `preview` column links to the screenshot if available. Treat logs and screenshots as local diagnostics. They may contain dealer URLs, identifiers and form content. Avoid committing generated reports, including root-level `baseline_replay.csv`.
-
-| Outcome | Meaning and next check |
+| Preview outcome | What to check |
 |---|---|
-| READY | All mapped fields verified and offline checks passed. Check vehicle availability separately. |
-| REVIEW_REQUIRED | Read `review_reason`, `diagnostics` and the original form screenshot. Leave consent decisions to a person. |
-| NOT_READY | Check required values, field mapping and browser validation errors. |
-| HTTP_403 | The site denied a request. Record the affected stage and URL. |
-| FAILED | Review the last successful stage, the log and the corresponding screenshot. |
-| TIMEOUT | Check the last completed step and the per-site time limit. |
+| `READY` | Mapped values verified and offline validation passed. Check `submission_precheck` and vehicle availability separately. |
+| `REVIEW_REQUIRED` | Inspect `review_reason`, field requirements and the original screenshot. |
+| `NOT_READY` | Check missing values, mappings and browser validation errors. |
+| `HTTP_403` | The site denied access. Check the recorded stage and URL. |
+| `FAILED` or `TIMEOUT` | Inspect the last completed step and its log. |
 
-Batch exit codes are 0 for all READY, 2 for review-only exceptions, 1 if any site fails, times out, denies access or returns NOT_READY, and 130 for interruption. A nonzero batch exit can still have a complete report. Single-site inspection can exit 0 after mapping without a preview.
+The preview runner exits with 0 when all sites are ready, 2 for review-only exceptions, 1 for other failures and 130 on interruption. Reports, screenshots and logs may contain URLs, identifiers and form content. Keep them local.
 
-A checkbox at index 6 corresponds to field 7 in the discovery log. Required HTML or ARIA attributes, explicit validation markers and single-control wrapper classes can trigger review. The scanner rechecks certain forms with starred labels and missing native flags for up to two seconds. An unresolved requirement stays under review. `captcha_detected` records an indicator separately. A missing or false indicator cannot prove that a challenge will never appear.
+## Limitations
 
-## Code map
-
-| Files | Responsibility |
-|---|---|
-| `evaluate_sites.py`, `src/submission.py` | Arbitrary URL evaluation, live field verification, duplicate prevention and receipt detection |
-| `main.py`, `run_all_sites.py` | Single-site orchestration, sequential runs, log parsing and reports |
-| `src/browser.py`, `src/config.py`, `src/homepage.py` | Browser lifecycle, timeouts, links and popups |
-| `src/inventory.py`, `src/inventory_routes.py`, `src/conditions.py` | Rank links, follow eligible model routes, verify new inventory |
-| `src/vehicle.py`, `src/detail_discovery.py`, `src/vehicle_navigation.py`, `src/vehicle_verification.py` | Discover vehicles, match VINs and verify detail pages |
-| `src/vehicle_availability.py`, `src/structured_availability.py` | Rank candidate vehicles and combine text with VIN-specific evidence |
-| `src/forms.py`, `src/inquiry_patterns.py`, `src/field_mapping.py` | Locate inquiry controls, inspect fields and map them |
-| `src/form_preview.py`, `src/form_filling.py`, `src/customer.py`, `src/form_validation.py` | Reconstruct the form, fill synthetic data and validate offline |
-
-See the [Phase 6.8 verification guide](docs/phase-6-8.md) for the evidence rules, known limitations, baseline and regression procedure.
-
-See the [Phase 7.2 retest](docs/phase-7-2.md) for the ten-homepage preview results and limitations.
-
-See the [Phase 7.3 discovery recovery guide](docs/phase-7-3.md) for
-dynamic inventory, alternate listing, dialog and slow-document recovery
-coverage. The guide includes dated original-ten and final 20-site preview
-baselines, Brandon Honda recovery evidence and all external limitations.
+- Access restrictions, parked domains, slow pages and unsupported widgets can prevent discovery. Inventory and visible controls may change between runs.
+- Required consent, unresolved selections and verification challenges can stop automation. The tool leaves consent decisions to a person. Synthetic contact details may fail a site's validation.
+- Availability evidence can disagree across listing cards, detail text and structured data. Check conflicting or unknown vehicle status separately from form readiness.
+- Live sites may observe typing before submission. The tool never automatically retries a submit click. A local marker in `logs/submission_attempts/` guards against repeated attempts for the same homepage host and VIN. Separate checkouts or deleted logs can defeat this protection.
