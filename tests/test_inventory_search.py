@@ -25,3 +25,15 @@ def test_exclude_other_conditions(condition):
 
 def test_unrelated_tp_not_inventory():
     assert score_inventory_link(dict(text="Home", href=ROOT + "/service/?tp=new"))[0] == 0
+
+
+@pytest.mark.parametrize("href", [
+    ROOT + "/new-honda-vehicles/",
+    ROOT + "/new-honda-vehicles/civic-sedan/",
+])
+def test_dealer_specific_new_inventory_route(href):
+    score, reasons = score_inventory_link(
+        dict(text="New", href=href, in_navigation=True)
+    )
+    assert score >= 40
+    assert "New dealer inventory endpoint +40" in reasons

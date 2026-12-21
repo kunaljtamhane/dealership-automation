@@ -11,6 +11,7 @@ from src.inquiry_patterns import INQUIRY_SOURCE, matches_dealer_price
     ("Get Your Bill Jacobs Price", "www.billjacobsvw.com", True),
     ("Get The Patrick Price", "www.patrickhyundai.com", True),
     ("Get Example Price", "www.exampleauto.com", True),
+    ("Request Lower Price!", "brandonhonda.com", True),
     ("Get Patrick Price", "unrelated.example", False),
     ("Reserve Now", "dealer.example", False),
     ("Schedule Test Drive", "dealer.example", False),

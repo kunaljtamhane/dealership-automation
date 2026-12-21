@@ -1,4 +1,6 @@
 import logging
+
+from src.listing_dom import LISTING_ROOTS
 import re
 
 from datetime import datetime
@@ -25,8 +27,9 @@ from src.config import (
     SCREENSHOTS_DIR,
 )
 
+from src.browser import open_document
 from src.homepage import dismiss_popups
-from src.inventory_routes import model_routes, expand_models, extra_details, log_listing_samples
+from src.inventory_routes import grouped_links, queue_grouped_links, model_routes, expand_models, extra_details, log_listing_samples
 from src.conditions import classify_inventory_condition
 
 
@@ -73,6 +76,11 @@ def score_inventory_link(link: dict) -> tuple[int, list[str]]:
 
     query = parse_qs(parsed_url.query.lower())
 
+    # Shared menu labels sometimes describe both categories.
+    visible = normalize_text(link.get("text", ""))
+    if (re.fullmatch(r"(?:shop |view )?new (?:inventory|vehicles|cars)", visible)
+            and re.search(r"\bnew (?:inventory|vehicles|cars)\b", path)):
+        text = re.sub(r"\bnew (?:and|&) (?:used|pre owned|preowned)\b", "new", text)
     combined = f"{text} {path}"
 
     # Scheduling pages can include "new vehicle" in their URL.
@@ -135,6 +143,14 @@ def score_inventory_link(link: dict) -> tuple[int, list[str]]:
     new_endpoint = bool(re.search(
         r"/searchnew\.aspx/?$", parsed_url.path, re.IGNORECASE
     ))
+    dealer_new_inventory = bool(re.search(
+        r"/new-(?:[a-z0-9]+-){0,2}(?:vehicles|cars|inventory)(?:/|$)",
+        parsed_url.path,
+        re.IGNORECASE,
+    ))
+    if dealer_new_inventory:
+        score += 40
+        reasons.append("New dealer inventory endpoint +40")
     if new_endpoint:
         score += 40
         reasons.append("New inventory search endpoint +40")
@@ -146,7 +162,7 @@ def score_inventory_link(link: dict) -> tuple[int, list[str]]:
 
     # New vehicle URL pattern.
     if re.search(
-        r"\bnew\s+(vehicles?|cars?|inventory|"
+        r"\binventory\s+new(?:\s|$)|\bnew\s+(vehicles?|cars?|inventory|"
         r"trucks?|suvs?)\b",
         path,
     ):
@@ -154,7 +170,7 @@ def score_inventory_link(link: dict) -> tuple[int, list[str]]:
         reasons.append("New vehicle URL +40")
 
     # Explicit new inventory condition.
-    if "new" in conditions:
+    if "new" in conditions and not re.search(r"\binventory new\b", path):
         score += 50
         reasons.append("New inventory query parameter +50")
 
@@ -199,16 +215,23 @@ def score_inventory_link(link: dict) -> tuple[int, list[str]]:
 
     # Penalize research pages.
     if re.search(
-        r"\b(research|showroom|reviews?|"
+        r"\b(research|reviews?|"
         r"comparison|brochure)\b",
         combined,
     ):
         score -= 40
         reasons.append("Research page -40")
+    elif re.search(r"\bshowroom\b", combined) and not re.search(
+        r"\b(?:shop|browse|search|view) (?:all )?new (?:vehicles|cars|inventory)\b", text
+    ):
+        score -= 40
+        reasons.append("Showroom without explicit inventory intent -40")
 
     # Prefer general inventory over filtered listings.
     filter_keys = {
         "model",
+        "modelfamily",
+        "fuel-type",
         "series",
         "body",
         "bodystyle",
@@ -216,7 +239,9 @@ def score_inventory_link(link: dict) -> tuple[int, list[str]]:
         "trim",
     }
 
-    if filter_keys.intersection(query):
+    if filter_keys.intersection(query) or re.search(
+        r"/(?:models?|vehicle-type|body-style|trim|make)[=-][^/]+", parsed_url.path, re.I
+    ):
         score -= 20
         reasons.append("Filtered inventory -20")
 
@@ -269,6 +294,14 @@ def rank_inventory_links(links: list[dict]) -> list[dict]:
         len(candidates),
     )
 
+    # Keep the strongest label per destination. Preserve hash-router paths.
+    unique = {}
+    for candidate in candidates:
+        parsed = urlparse(candidate["href"])
+        fragment = parsed.fragment if parsed.fragment.startswith(("/", "!")) else ""
+        key = (parsed.scheme, parsed.netloc.lower(), parsed.path.rstrip("/"), parsed.query, fragment)
+        unique.setdefault(key, candidate)
+    candidates = list(unique.values())
     model_routes(candidates, links)
     return candidates[:MAX_INVENTORY_CANDIDATES]
 
@@ -344,9 +377,7 @@ def inspect_inventory(page: Page) -> dict:
                 );
             };
 
-            const root =
-                document.querySelector("main") ||
-                document.body;
+            """ + LISTING_ROOTS + r"""
 
             const text = root.innerText || "";
 
@@ -365,7 +396,7 @@ def inspect_inventory(page: Page) -> dict:
             ];
 
             const cards = Array.from(
-                root.querySelectorAll(cardSelectors.join(","))
+                listingElements(cardSelectors.join(","))
             ).filter(visible);
 
             // Avoid counting nested cards twice.
@@ -379,7 +410,7 @@ def inspect_inventory(page: Page) -> dict:
 
             // Detect potential vehicle detail links.
             const detailLinks = Array.from(
-                root.querySelectorAll("a[href]")
+                listingElements("a[href]")
             ).filter(link => {
                 if (!visible(link)) {
                     return false;
@@ -422,7 +453,7 @@ def inspect_inventory(page: Page) -> dict:
 
             // Detect VINs stored in HTML attributes.
             const attributeVins = Array.from(
-                root.querySelectorAll("[data-vin]")
+                listingElements("[data-vin]")
             )
                 .filter(visible)
                 .map(element =>
@@ -465,7 +496,7 @@ def inspect_inventory(page: Page) -> dict:
 
             // Extract visible page headings.
             const headings = Array.from(
-                root.querySelectorAll(
+                listingElements(
                     "h1, h2, [role='heading']"
                 )
             )
@@ -602,6 +633,10 @@ def wait_for_inventory(page: Page) -> dict:
 
         elapsed = monotonic() - start_time
 
+        if elapsed >= 3 and not evidence["vins"] and not evidence["detail_links"] and grouped_links(page):
+            logger.info("Grouped inventory links detected")
+            return evidence
+
         # Allow dynamic content to render before
         # identifying model selection pages.
         if (
@@ -623,8 +658,19 @@ def wait_for_inventory(page: Page) -> dict:
             )
             return evidence
 
-        page.wait_for_timeout(500)
-
+        # Wake on rendered listing changes. Keep a timer for shadow roots and CSS changes.
+        page.evaluate("""() => new Promise(resolve => {
+            const observer = new MutationObserver(done);
+            const timer = setTimeout(done, 550);
+            function done() {
+                observer.disconnect();
+                clearTimeout(timer);
+                setTimeout(resolve, 100);
+            }
+            observer.observe(document.querySelector('main') || document.body,
+                             {childList: true, subtree: true, attributes: true,
+                              attributeFilter: ['href', 'data-vin']});
+        })""")
         evidence = inspect_inventory(page)
 
     return evidence
@@ -684,11 +730,7 @@ def navigate_to_inventory(
         )
 
         try:
-            response = page.goto(
-                url,
-                wait_until="domcontentloaded",
-                timeout=INVENTORY_NAVIGATION_TIMEOUT,
-            )
+            response = open_document(page, url, INVENTORY_NAVIGATION_TIMEOUT)
 
             if response is None or not response.ok:
                 logger.warning(
@@ -788,7 +830,7 @@ def navigate_to_inventory(
 
             # Capture a screenshot of every candidate.
             timestamp = datetime.now().strftime(
-                "%Y%m%d_%H%M%S"
+                "%Y%m%d_%H%M%S_%f"
             )
 
             screenshot_path = (
@@ -854,6 +896,8 @@ def navigate_to_inventory(
 
             if new_destination and not evidence["empty_inventory"] and not is_valid_inventory(evidence):
                 log_listing_samples(page)
+                if not any(evidence[k] for k in ("vins", "stock_numbers", "detail_links")):
+                    queue_grouped_links(page, candidate, attempts, MAX_INVENTORY_ATTEMPTS)
                 expand_models(candidate, evidence, attempts, MAX_INVENTORY_ATTEMPTS)
 
             # Reject model selection pages without

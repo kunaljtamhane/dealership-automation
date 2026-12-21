@@ -234,6 +234,11 @@ def map_form_fields(form: dict) -> dict:
     ambiguous = {}
     ignored = []
 
+    options = [f for f in form.get("fields", []) if f.get("contact_choice")]
+    use_email = (len(options) == 2 and {f["contact_choice"] for f in options} == {"email", "phone"}
+                 and len({f["name"] for f in options}) == 1
+                 and all(f["required"] and not f.get("optional_by") for f in options))
+
     for index, field in enumerate(
         form.get("fields", [])
     ):
@@ -247,14 +252,19 @@ def map_form_fields(form: dict) -> dict:
             field.get("type") or ""
         ).lower()
 
-        if (
+        if use_email and field.get("contact_choice"):
+            if field["contact_choice"] == "phone":
+                continue
+            classification = "contact_method"
+        elif (
             field.get("disabled")
             or field_type in IGNORED_TYPES
         ):
             ignored.append(entry)
             continue
 
-        classification = classify_field(field)
+        else:
+            classification = classify_field(field)
 
         if classification is None:
             unmapped.append(entry)

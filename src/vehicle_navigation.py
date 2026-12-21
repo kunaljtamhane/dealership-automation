@@ -12,6 +12,7 @@ from playwright.sync_api import (
     TimeoutError as PlaywrightTimeoutError,
 )
 
+from src.browser import open_document
 from src.config import (
     VEHICLE_LOAD_TIMEOUT,
     VEHICLE_CLICK_TIMEOUT,
@@ -40,6 +41,46 @@ logger = logging.getLogger("dealership_automation")
 # ============================================================
 # 1. COOKIE NOTICE HANDLING
 # ============================================================
+
+def _necessary_cookies_only(frame) -> bool:
+    """Use only an explicit cookie manager with recognizable opt-in controls."""
+    manage = frame.get_by_role("button", name=re.compile(r"^manage cookie settings$", re.I))
+    if manage.count() != 1 or not manage.is_visible():
+        return False
+    manage.click(timeout=2000)
+    save_label = re.compile(r"^save(?: (?:cookie )?settings)?$", re.I)
+    panel = frame.locator('section:visible, [role=dialog]:visible').filter(
+        has_text=re.compile(r"cookies?", re.I)
+    ).filter(has=frame.get_by_role("button", name=save_label))
+    panel.first.wait_for(state="visible", timeout=2000)
+    if panel.count() != 1 or panel.locator('form, input:not([type=checkbox]), select, textarea, [role=switch]').count():
+        return False
+    options = panel.locator('input[type=checkbox]:enabled')
+    if not options.count() or panel.locator('input[type=checkbox]:disabled:checked').count() != 1:
+        return False
+    for option in options.all():
+        name = option.evaluate("""el => [el.id, el.name, el.getAttribute('aria-label'),
+            ...Array.from(el.labels, l => l.innerText)].join(' ')""")
+        if (not re.search(r"functional|marketing|advertising|analytics|performance", name, re.I)
+                or re.search(r"opt.out|reject|deny|disable|do not|necessary|required|essential", name, re.I)):
+            return False
+        if option.is_checked():
+            if option.is_visible():
+                try:
+                    option.uncheck(timeout=800)
+                    continue
+                except PlaywrightTimeoutError:
+                    pass
+            key = option.get_attribute("id") or ""
+            if not re.fullmatch(r"[\w-]+", key) or not option.is_checked():
+                return False
+            panel.locator(f'label[for="{key}"]').click(timeout=1200)
+    if not options.count() or panel.locator("input:enabled:checked").count():
+        return False
+    panel.get_by_role("button", name=save_label).click(timeout=2000)
+    panel.first.wait_for(state="hidden", timeout=2000)
+    return True
+
 
 def dismiss_cookie_notice(page: Page) -> bool:
     """Dismiss cookie notices without accepting optional cookies."""
@@ -116,6 +157,10 @@ def dismiss_cookie_notice(page: Page) -> bool:
 
                 return True
 
+            if _necessary_cookies_only(frame):
+                logger.info("Saved cookie preferences with optional cookies disabled")
+                return True
+
         except PlaywrightError as exc:
             logger.debug(
                 "Cookie dismissal failed: %s",
@@ -130,6 +175,47 @@ def dismiss_cookie_notice(page: Page) -> bool:
 # ============================================================
 # 2. DIRECT VEHICLE URL DISCOVERY
 # ============================================================
+
+def card_detail_link(inventory_url: str, vehicle: dict) -> str | None:
+    """Resolve card-local identifiers. The destination must still verify the VIN."""
+    key = (vehicle.get("card_uuid") or "").lower()
+    base = urlparse(inventory_url)
+    matches = set()
+    counts = {}
+    titles = set()
+    for item in vehicle.get("interactive_elements", []):
+        if item.get("tag") != "a":
+            continue
+        href = item.get("href") or ""
+        dest = urlparse(href)
+        if base.scheme not in ("https", "http") or (dest.scheme, dest.netloc) != (base.scheme, base.netloc):
+            continue
+        if re.search(r"\b(?:used|certified|pre[- ]?owned|trade|credit|finance|compare|print|share|submit|reserve|buy|apply|delete)\b", href, re.I):
+            continue
+        label = item.get("text") or ""
+        match = re.match(r"new\s+(20[23]\d)\s+", label, re.I)
+        if re.fullmatch(r"[a-f0-9]{32}", key):
+            if match and re.fullmatch(rf"/[a-z-]*new(?:-inventory)?/[^/]+/{match[1]}[-+_][^/]+-{key}\.html?", dest.path, re.I):
+                matches.add(href)
+            continue
+        if not vehicle.get("vin") or dest.query or dest.fragment:
+            continue
+        if not re.fullmatch(
+            r"(?:/details/(?:[\w-]+/)*20[23]\d-[\w-]+-\d{6,12}"
+            r"|/[\w-]+-20[23]\d-[\w-]+-[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12})/?",
+            dest.path, re.I
+        ):
+            continue
+        counts[href] = counts.get(href, 0) + 1
+        title = re.match(r"(?:new\s+)?(20[23]\d)\s+(\w+)", label, re.I)
+        if title and re.search(r"\bnew\b", label, re.I) and all(
+            re.search(rf"[-/]{re.escape(token)}-", dest.path, re.I) for token in title.groups()
+        ):
+            titles.add(href)
+    if len(counts) == 1:
+        matches.update(url for url in titles if counts[url] >= 2)
+    return next(iter(matches)) if len(matches) == 1 else None
+
 
 def find_direct_vehicle_urls(
     page: Page,
@@ -500,7 +586,10 @@ def inspect_vehicle_details(
                 document.querySelector("main") ||
                 document.body;
 
-            const text = root.innerText || "";
+            // Adjacent inline VIN and stock labels can lose their separator.
+            const text = (root.innerText || "").replace(
+                /(\bVIN\s*[:#-]*\s*[A-HJ-NPR-Z0-9]{17})(?=Stock\s*[:#])/gi, "$1 "
+            );
 
             const visibleVins = extractVins(text);
 
@@ -1047,12 +1136,18 @@ def navigate_to_vehicle(
                 vehicle,
             )
 
+            if not direct_urls:
+                card_url = card_detail_link(inventory_url, vehicle)
+                if card_url:
+                    logger.info("Matched vehicle detail link from card identifiers")
+                    direct_urls = [card_url]
+
             if direct_urls:
 
                 direct_url = direct_urls[0]
 
                 logger.info(
-                    "Navigation strategy: Direct VIN URL"
+                    "Navigation strategy: Direct vehicle link"
                 )
 
                 logger.info(
@@ -1061,11 +1156,7 @@ def navigate_to_vehicle(
                 )
 
                 try:
-                    response = page.goto(
-                        direct_url,
-                        wait_until="domcontentloaded",
-                        timeout=VEHICLE_LOAD_TIMEOUT,
-                    )
+                    response = open_document(page, direct_url, VEHICLE_LOAD_TIMEOUT)
 
                     if response is None or not response.ok:
                         logger.warning(

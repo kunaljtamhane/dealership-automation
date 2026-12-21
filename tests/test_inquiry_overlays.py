@@ -72,3 +72,14 @@ def test_fully_blocked_control_is_not_forced(page):
     """)
     assert forms.discover_inquiry_form(page) is None
     assert not page.evaluate("window.clicked")
+
+
+def test_keyboard_reward_close(page):
+    page.set_content('<iframe></iframe>')
+    frame = page.frames[1]
+    frame.set_content("""
+        <div tabindex="0" role="button" aria-label="Close" style="pointer-events:none"
+             onkeydown="if(event.key==='Enter') this.hidden=true">Dismiss</div>
+    """ + REWARD)
+    forms._dismiss_reward(page, forms.inspect_form_fields(page))
+    assert frame.get_by_role("button", name="Close").count() == 0

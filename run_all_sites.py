@@ -117,6 +117,7 @@ def resolve_availability(card, detail):
 def review_details(text, outcome):
     """Explain review decisions without copying labels or field values."""
     checks = {}
+    consent = set()
     current = None
     captcha = ""
     flags = []
@@ -129,6 +130,7 @@ def review_details(text, outcome):
         if level == "INFO":
             if message == "INQUIRY FORM ANALYSIS":
                 checks.clear()
+                consent.clear()
                 captcha = ""
                 current = None
             if message in ("CAPTCHA indicator detected: True", "CAPTCHA indicator detected: False"):
@@ -139,6 +141,9 @@ def review_details(text, outcome):
                 if field:
                     current = int(field[1]) - 1
                     checks[current] = (field[2], [])
+            if current is not None and message.startswith(("Label: ", "ARIA label: ", "Labelled by: ")):
+                if re.search(r"\b(?:consent|telemarketing|promotional|marketing|may (?:contact|call|text|email) me|agree to receive)\b", message, re.I):
+                    consent.add(current)
             if current is not None and message.startswith("Requirement evidence | required="):
                 raw = message.partition("required=")[2].partition(" | optional=")[0]
                 markers = [m for m in re.findall(r"'([^']+)'", raw) if m in {
@@ -159,6 +164,8 @@ def review_details(text, outcome):
         kind, markers = checks.get(index, ("selection", []))
         evidence = f" ({', '.join(markers)})" if markers else ""
         flags.append(f"Required {kind} at index {index}{evidence}")
+        if index in consent:
+            flags.append("Contact consent requires a personal decision")
     if outcome == "REVIEW_REQUIRED" and not flags:
         flags.append("See validation diagnostics")
     return {"review_reason": " | ".join(dict.fromkeys(flags)), "captcha_detected": captcha}
@@ -227,7 +234,11 @@ def parse_log(text, code):
 
     stage = "validation" if report else "unknown"
     if not report and outcome == "FAILED":
-        if "Homepage returned an unsuccessful HTTP status" in problems:
+        if "Homepage domain is for sale" in problems:
+            stage, reason = "homepage", "Parked domain (for sale)"
+        elif "Homepage displayed an access denial" in problems:
+            stage, reason = "homepage", "Homepage displayed an access denial"
+        elif "Homepage returned an unsuccessful HTTP status" in problems:
             stage = "homepage"
             reason = "Homepage HTTP " + info.get("HTTP status", "unknown")
         elif "Unable to locate verified new inventory" in problems:
@@ -257,6 +268,7 @@ def parse_log(text, code):
         "excluded": info.get("Unavailable vehicles excluded", ""),
         "inquiry": info.get("Selected inquiry control", ""),
         "form_heading": info.get("Form heading", ""),
+        "submission_precheck": info.get("Submission precheck", ""),
         "mapped": report.get("Mapped fields", ""),
         "verified": report.get("Verified fields", ""),
         "field_validation": report.get("Field validation", ""),
@@ -293,7 +305,9 @@ def save_reports(folder, rows):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--list", action="store_true", help="Show sites without launching browsers")
-    parser.add_argument("--only", nargs="+", choices=SITES, help="Run selected site IDs")
+    inputs = parser.add_mutually_exclusive_group()
+    inputs.add_argument("--file", type=Path, help="Preview one homepage per line instead of the configured sites")
+    inputs.add_argument("--only", nargs="+", choices=SITES, help="Run selected site IDs")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--headed", action="store_true", help="Display Chromium (default)")
     mode.add_argument("--headless", dest="headed", action="store_false", help="Hide Chromium")
@@ -301,11 +315,23 @@ def main():
     parser.add_argument("--timeout", type=int, default=240, help="Seconds per dealer (default 240)")
     parser.add_argument("--project", type=Path, help="Directory containing main.py and src/")
     args = parser.parse_args()
-    keys = list(dict.fromkeys(args.only or SITES))
+    if args.file:
+        from main import validate_url
+        from urllib.parse import urlsplit
+        try:
+            urls = [validate_url(line) for line in args.file.read_text(encoding="utf-8").splitlines()
+                    if line.strip()]
+        except (OSError, UnicodeError, argparse.ArgumentTypeError) as exc:
+            parser.error(str(exc))
+        if not urls or len(set(urls)) != len(urls):
+            parser.error("Supply a non-empty list of unique homepages")
+        sites = [(f"site{i}", urlsplit(url).netloc, url) for i, url in enumerate(urls, 1)]
+    else:
+        sites = [(key, SITES[key], homepage(key)) for key in dict.fromkeys(args.only or SITES)]
     if args.list:
-        for key in keys:
-            print(f"{key:26} {SITES[key]:36} {homepage(key)}")
-        print(f"{len(keys)} sites")
+        for key, dealer, url in sites:
+            print(f"{key:26} {dealer:36} {url}")
+        print(f"{len(sites)} sites")
         return 0
     if args.timeout <= 0:
         parser.error("--timeout must be positive")
@@ -319,10 +345,9 @@ def main():
     print(f"Offline preview results: {folder}", flush=True)
     rows = []
     try:
-        for number, key in enumerate(keys, 1):
-            url = homepage(key)
+        for number, (key, dealer, url) in enumerate(sites, 1):
             log = folder / f"{number:02d}_{key}.log"
-            print(f"[{number}/{len(keys)}] {SITES[key]} ...", flush=True)
+            print(f"[{number}/{len(sites)}] {dealer} ...", flush=True)
             start = time.monotonic()
             try:
                 code = run_site(project, url, log, args)
@@ -331,7 +356,7 @@ def main():
                 data = parse_log("", -1)
                 data.update(exit_code=None, reason=str(exc))
             seconds = round(time.monotonic() - start, 1)
-            rows.append(dict(mode="headed" if args.headed else "headless", dealer=SITES[key], url=url, seconds=seconds, log=log.name, **data))
+            rows.append(dict(mode="headed" if args.headed else "headless", dealer=dealer, url=url, seconds=seconds, log=log.name, **data))
             save_reports(folder, rows)
             stock = (f"{data['availability']} ({data['availability_source']})"
                      if data['availability'] else "not evaluated")

@@ -75,3 +75,49 @@ def log_listing_samples(page):
         })
     """)
     logger.info("Inventory heading link samples: %s", samples)
+
+
+def grouped_links(page):
+    """Follow actual model links with a visible, positive availability count."""
+    return page.locator('a[href]:visible').evaluate_all(r"""
+        links => {
+            const base = location.pathname.replace(/\/+$/, '') + '/';
+            if (base === '/') return [];
+            const found = new Map();
+            for (const a of links) {
+                if (a.closest('header,footer,nav,form,[aria-hidden=true]')) continue;
+                const text = a.innerText.trim().replace(/\s+/g, ' ');
+                // Some cards put a separate availability badge between count and model.
+                const priced = text.match(/^[1-9]\d*\s+(?:available\s+)?(.+?)\s+starting at\s*\$[\d,]+\b/i);
+                if (!priced && !/^[1-9]\d* available\s+\S/i.test(text)) continue;
+                const url = new URL(a.href);
+                if (url.origin !== location.origin || url.username || url.password ||
+                    !url.pathname.startsWith(base) || url.hash) continue;
+                const suffix = url.pathname.slice(base.length);
+                if (!/^[\w-]+(?:\/[\w-]+)?\/?$/.test(suffix)) continue;
+                if (priced) {
+                    const key = s => s.toLowerCase().replace(/[^a-z0-9]/g, '');
+                    if (!suffix.includes('/') || key(priced[1]) !== key(suffix)) continue;
+                }
+                if ([...url.searchParams.keys()].some(k =>
+                    !/^(paymenttype|instock|intransit|inproduction|year|model|make|trim|sort|condition)$/i.test(k))) continue;
+                if (/\b(used|cpo|certified|pre[- ]?owned|service|parts|trade|apply|login|finance|credit|reserve)\b/i.test(
+                    text + ' ' + suffix + ' ' + [...url.searchParams.values()].join(' '))) continue;
+                found.set(url.href, text.slice(0, 80));
+            }
+            return [...found].map(([href, text]) => ({href, text}));
+        }
+    """)
+
+
+def queue_grouped_links(page, candidate, attempts, limit):
+    if candidate.get("grouped"):
+        return
+    seen = {item["href"] for item in attempts}
+    for link in grouped_links(page):
+        if len(attempts) >= limit:
+            break
+        if link["href"] not in seen:
+            logger.info("Following available model group: %s", link["text"])
+            attempts.append(dict(**link, score=candidate["score"], grouped=True))
+            seen.add(link["href"])

@@ -1,5 +1,7 @@
 import logging
 
+from src.listing_dom import LISTING_ROOTS
+
 from playwright.sync_api import Page
 
 
@@ -14,9 +16,7 @@ def discover_vehicle_cards(page: Page) -> list[dict]:
     vehicles = page.evaluate(
         r"""
         () => {
-            const root =
-                document.querySelector("main") ||
-                document.body;
+            """ + LISTING_ROOTS + r"""
 
             const vinPattern =
                 /\b[A-HJ-NPR-Z0-9]{17}\b/g;
@@ -170,6 +170,7 @@ def discover_vehicle_cards(page: Page) -> list[dict]:
 
                 vehicles.set(vin, {
                     vin: vin,
+                    card_uuid: container.getAttribute("data-uuid") || "",
                     stock_number:
                         stockMatch ? stockMatch[1] : "",
                     price:
@@ -191,37 +192,40 @@ def discover_vehicle_cards(page: Page) -> list[dict]:
             };
 
             // Discover VINs present in text nodes.
-            const walker = document.createTreeWalker(
-                root,
-                NodeFilter.SHOW_TEXT
-            );
+            for (const scope of roots) {
+                const walker = document.createTreeWalker(
+                    scope,
+                    NodeFilter.SHOW_TEXT
+                );
 
-            let node;
+                let node;
 
-            while ((node = walker.nextNode())) {
+                while ((node = walker.nextNode())) {
 
-                const parent = node.parentElement;
+                    const parent = node.parentElement;
 
-                if (
-                    !parent ||
-                    parent.closest(
-                        "script, style, noscript, template"
-                    )
-                ) {
-                    continue;
+                    if (
+                        !parent ||
+                        parent.closest(
+                            "script, style, noscript, template"
+                        )
+                    ) {
+                        continue;
+                    }
+
+                    const matches =
+                        (node.textContent || "").match(vinPattern)
+                        || [];
+
+                    for (const vin of matches) {
+                        processVehicle(vin, parent);
+                    }
                 }
 
-                const matches =
-                    (node.textContent || "").match(vinPattern)
-                    || [];
-
-                for (const vin of matches) {
-                    processVehicle(vin, parent);
-                }
             }
 
             // Discover VINs present in HTML attributes.
-            for (const element of root.querySelectorAll(
+            for (const element of listingElements(
                 "[data-vin]"
             )) {
                 const vin = (
@@ -240,7 +244,7 @@ def discover_vehicle_cards(page: Page) -> list[dict]:
                 const urlVin =
                     /(?<![A-Z0-9])[A-HJ-NPR-Z0-9]{17}(?![A-Z0-9])/g;
 
-                for (const link of root.querySelectorAll("a[href]")) {
+                for (const link of listingElements("a[href]")) {
                     if (!visible(link) || link.closest("header, nav, footer")) {
                         continue;
                     }

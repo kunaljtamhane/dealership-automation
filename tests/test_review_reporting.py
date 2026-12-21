@@ -42,3 +42,20 @@ def test_old_log_without_markers():
 
 def test_other_review():
     assert review_details("", "REVIEW_REQUIRED")["review_reason"] == "See validation diagnostics"
+
+
+@pytest.mark.parametrize("label", ["I consent to calls", "Dealer may contact me", "Promotional offers"])
+def test_consent_review_omits_private_text(label):
+    text = log("INFO | Field 2 | Tag: input | Type: checkbox",
+               "INFO | Label: " + label + " 3125550142",
+               "WARNING | Manual selection required at index 1")
+    reason = review_details(text, "REVIEW_REQUIRED")["review_reason"]
+    assert "Contact consent" in reason
+    assert label not in reason and "3125550142" not in reason
+
+
+def test_consent_does_not_leak_between_forms():
+    text = log("INFO | Field 2 | Tag: input | Type: checkbox", "INFO | Label: Consent",
+               "INFO | INQUIRY FORM ANALYSIS", "INFO | Field 2 | Tag: input | Type: checkbox",
+               "WARNING | Manual selection required at index 1")
+    assert "consent" not in review_details(text, "REVIEW_REQUIRED")["review_reason"]

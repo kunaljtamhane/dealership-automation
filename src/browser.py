@@ -1,7 +1,9 @@
+import logging
 from contextlib import contextmanager
 from typing import Iterator
+from time import monotonic
 
-from playwright.sync_api import Page, sync_playwright
+from playwright.sync_api import Page, TimeoutError as BrowserTimeout, sync_playwright
 
 from src.config import (
     HEADLESS,
@@ -46,3 +48,26 @@ def create_browser(headless: bool = HEADLESS) -> Iterator[Page]:
 
         finally:
             browser.close()
+
+
+def open_document(page: Page, url: str, timeout: int = NAVIGATION_TIMEOUT):
+    """Keep a committed response if slow scripts delay DOMContentLoaded."""
+
+    deadline = monotonic() + timeout / 1000
+
+    def remaining_ms():
+        # Playwright interprets zero as an unlimited wait.
+        return max(1, int((deadline - monotonic()) * 1000))
+
+    response = page.goto(url, wait_until="commit", timeout=timeout)
+    if response is None or not response.ok:
+        return response
+    try:
+        page.wait_for_load_state("domcontentloaded", timeout=min(remaining_ms(), 8000))
+    except BrowserTimeout:
+        # Require actual rendered content before handing off to stage-specific checks.
+        page.locator("body").wait_for(state="visible", timeout=remaining_ms())
+        logging.getLogger("dealership_automation").info(
+            "Document committed with slow scripts. Checking rendered content"
+        )
+    return response

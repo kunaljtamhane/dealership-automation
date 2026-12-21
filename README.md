@@ -1,14 +1,6 @@
 # Dealership automation
 
-This Python CLI checks whether a new vehicle inquiry form can be discovered, mapped and validated in an offline preview. It also records the dealership's published availability signals for the selected VIN.
-
-**Discovery visits live sites.** Chromium opens the inventory, vehicle and inquiry pages. Opening an inquiry widget can start a chat session. The preview recreates the fields in a separate offline browser context and uses synthetic values from `src/customer.py`. It leaves consent and contact-selection checkboxes alone. Submission is disabled. A READY preview cannot establish dealer acceptance, permission to contact a customer, or physical stock.
-
-## Phase 6.8 status
-
-The December 20, 2026 regression passed 371 automated tests. Of 22 sites, 16 returned READY, five required review and one denied inventory access. All 116 mapped fields verified across 21 offline previews. Published availability signals agreed or had a single recognized status for 18 vehicles. Two had conflicting evidence and one lacked a recognized status.
-
-See the [verified results and unresolved cases](docs/phase-6-8.md) before interpreting availability or readiness.
+Give the Python CLI a dealership homepage. It discovers new inventory, opens a VIN-matched vehicle details page and looks for an inquiry form. The submission command uses **Test Lead** and reports whether a new confirmation appeared. The 22-site list is only for offline regression testing.
 
 ## Setup
 
@@ -22,7 +14,33 @@ python -m playwright install chromium
 python -m pytest tests/ -q
 ```
 
-## Operating the CLI
+## Phase 7 submission
+
+After [setup](#setup), use one of these commands on authorized test targets. Replace the example URL or create a text file with one homepage per line.
+
+```sh
+python main.py https://dealer.example/ --submit
+python evaluate_sites.py --file homepages.txt --submit
+```
+
+**The submit flag sends a real inquiry.** No interaction is needed after launch. Without the flag, single-site inspection stops at mapping and `--preview-fill` fills a separate offline copy. Discovery in all modes visits the supplied site and may open a chat widget.
+
+Only `CONFIRMED` counts toward the recruiter’s 7/10 target. A preview marked `READY` says nothing about whether a dealer received a submission. See the [Phase 7 guide](docs/phase-7.md) for the test identity, retry rules, evidence, limitations and reproducible local trial.
+
+## Verification summary
+
+**550 tests passed.** Run `python tests/local_evaluation.py` for the complete local workflow. All ten synthetic sites confirmed exactly one inquiry each.
+
+The [final public-site checks](docs/assessment-results.md) produced 8/10 and 7/10 ready offline previews. Five and seven sites respectively passed the additional form control check. No public inquiries were sent in these runs. Live confirmation rates remain unmeasured.
+
+## Inspection and offline regression
+
+To test arbitrary URLs without sending inquiries, put one homepage per line in a text file. The preview runner defaults to a visible browser and uses the same discovery code as the submission command. Both require a vehicle detail page and use the Test Lead identity. Only inspection mode can fall back to a form on the inventory card. When a verified vehicle lacks an inquiry form, the tool can try up to two other distinct listings from that inventory before entering any data.
+
+```sh
+python run_all_sites.py --file homepages.txt --list
+python run_all_sites.py --file homepages.txt
+```
 
 List configured dealer IDs without opening a browser.
 
@@ -46,7 +64,11 @@ python run_all_sites.py
 
 The batch runner invokes one subprocess per dealership with `--preview-fill`. It displays Chromium by default. Add `--headless` for background operation or `--timeout 300` to change the per-dealer limit from 240 to 300 seconds. Keep the same mode when comparing runs. Use `--project PATH` to point the runner to another project root with a compatible CLI.
 
-## Reading results
+## Reading offline preview results
+
+Use `python review_batch.py logs/batch_NAME` with a saved preview directory to generate a local HTML review queue. The `submission_precheck` column records a read-only check of the live form, including the candidate submit button. A blank value means the check did not run. A reason describes a blocker. `PASSED` means the controls could be located at inspection time. Only a new site receipt during an authorized submission can produce `CONFIRMED`.
+
+Run `python tests/local_evaluation.py` to exercise submission against ten temporary local fixtures. The harness requires a confirmation and exactly one POST from each fixture.
 
 Open the report path printed by the runner. Each `logs/batch_*/` folder contains per-dealer logs and incremental `results.csv` and `results.json` files. The `preview` column links to the screenshot if available. Treat logs and screenshots as local diagnostics. They may contain dealer URLs, identifiers and form content. Avoid committing generated reports, including root-level `baseline_replay.csv`.
 
@@ -67,6 +89,7 @@ A checkbox at index 6 corresponds to field 7 in the discovery log. Required HTML
 
 | Files | Responsibility |
 |---|---|
+| `evaluate_sites.py`, `src/submission.py` | Arbitrary URL evaluation, live field verification, duplicate prevention and receipt detection |
 | `main.py`, `run_all_sites.py` | Single-site orchestration, sequential runs, log parsing and reports |
 | `src/browser.py`, `src/config.py`, `src/homepage.py` | Browser lifecycle, timeouts, links and popups |
 | `src/inventory.py`, `src/inventory_routes.py`, `src/conditions.py` | Rank links, follow eligible model routes, verify new inventory |
@@ -76,3 +99,10 @@ A checkbox at index 6 corresponds to field 7 in the discovery log. Required HTML
 | `src/form_preview.py`, `src/form_filling.py`, `src/customer.py`, `src/form_validation.py` | Reconstruct the form, fill synthetic data and validate offline |
 
 See the [Phase 6.8 verification guide](docs/phase-6-8.md) for the evidence rules, known limitations, baseline and regression procedure.
+
+See the [Phase 7.2 retest](docs/phase-7-2.md) for the ten-homepage preview results and limitations.
+
+See the [Phase 7.3 discovery recovery guide](docs/phase-7-3.md) for
+dynamic inventory, alternate listing, dialog and slow-document recovery
+coverage. The guide includes dated original-ten and final 20-site preview
+baselines, Brandon Honda recovery evidence and all external limitations.

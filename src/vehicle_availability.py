@@ -102,6 +102,13 @@ def classify_vehicle_availability(
     if not normalized:
         return UNKNOWN
 
+    # A transfer disclaimer about other locations does not describe this VIN.
+    normalized = re.sub(
+        r"\blocations?\s+are\s+not\s+(?:currently\s+)?in\s+our\s+inventory\s+\(not in stock\)"
+        r"(?=\s+but\s+can\s+be\s+made\s+available\b)",
+        "locations", normalized,
+    )
+
     # Negative evidence takes precedence.
     for pattern in UNAVAILABLE_PATTERNS:
 

@@ -15,7 +15,7 @@ def setup_logger() -> logging.Logger:
     if logger.handlers:
         return logger
 
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
 
     log_file = LOGS_DIR / f"run_{timestamp}.log"
 

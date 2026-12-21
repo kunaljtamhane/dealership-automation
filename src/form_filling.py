@@ -113,6 +113,13 @@ def populate_field(
         "element => (element.type || '').toLowerCase()"
     )
 
+    if field_type == "radio":
+        if (field_name != "contact_method" or expected_value.casefold() != "email"
+                or locator.input_value().casefold() != "email"):
+            return False
+        locator.check(timeout=2000)
+        return locator.is_checked()
+
     if tag == "select":
 
         if field_name != "contact_method":
@@ -156,10 +163,17 @@ def populate_field(
         }:
             return False
 
-        locator.fill(
-            expected_value,
-            timeout=FIELD_TIMEOUT,
-        )
+        fill_value = expected_value
+        if field_name == "phone":
+            pattern = locator.evaluate(
+                "element => element.pattern || \"\""
+            )
+            digits = re.sub(r"\D", "", expected_value)
+            if pattern and len(digits) == 10:
+                compact = pattern.replace("\\", "")
+                if "(d{3})" in compact or "ddd" in compact.lower():
+                    fill_value = f"({digits[:3]}) {digits[3:6]}-{digits[6:]}"
+        locator.fill(fill_value, timeout=FIELD_TIMEOUT)
 
         actual_value = locator.input_value(
             timeout=FIELD_TIMEOUT,

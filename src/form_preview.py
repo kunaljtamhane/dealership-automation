@@ -5,7 +5,7 @@ from datetime import datetime
 from playwright.sync_api import Page
 
 from src.config import SCREENSHOTS_DIR
-from src.customer import TEST_CUSTOMER
+from src.customer import TEST_LEAD
 from src.forms import inspect_form_fields
 from src.form_filling import fill_inquiry_form
 
@@ -116,6 +116,7 @@ def preview_form_filling(
                 const form =
                     document.getElementById("preview-form");
 
+                const preferences = new Map();
                 fields.forEach((field, index) => {
 
                     if (!["input", "textarea", "select"]
@@ -206,8 +207,21 @@ def preview_form_filling(
                         field.name ||
                         "Unlabelled field";
 
-                    form.appendChild(label);
-                    form.appendChild(element);
+                    let parent = form;
+                    if (field.contact_choice) {
+                        if (!preferences.has(field.name)) {
+                            const group = document.createElement("fieldset");
+                            const title = document.createElement("legend");
+                            title.textContent = "Preferred Method of Contact";
+                            group.appendChild(title);
+                            form.appendChild(group);
+                            preferences.set(field.name, group);
+                        }
+                        element.value = field.contact_choice;
+                        parent = preferences.get(field.name);
+                    }
+                    parent.appendChild(label);
+                    parent.appendChild(element);
                 });
             }
             """,
@@ -224,7 +238,7 @@ def preview_form_filling(
         result = fill_inquiry_form(
             preview,
             discovered[0],
-            TEST_CUSTOMER,
+            TEST_LEAD,
         )
         # Phase 6.3: Validate populated fields.
         logger.info("Starting field validation")
@@ -232,7 +246,7 @@ def preview_form_filling(
         field_validation = validate_form_readiness(
             form,
             result,
-            TEST_CUSTOMER,
+            TEST_LEAD,
         )
 
         logger.info(

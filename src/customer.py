@@ -42,3 +42,13 @@ TEST_CUSTOMER = Customer(
     message="I am interested in this vehicle.",
     contact_method="Email",
 )
+
+# Shared by the offline CLI preview and the authorized submission workflow.
+TEST_LEAD = Customer(
+    first_name="Test",
+    last_name="Lead",
+    email="test.lead@example.com",
+    phone="3125550142",
+    zip_code="60540",
+    message="Automated test inquiry for this vehicle. Please disregard. No follow-up requested.",
+)

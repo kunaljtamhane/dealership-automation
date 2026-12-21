@@ -36,8 +36,24 @@ def _blocked_reason(control: Locator) -> str:
         r"""
         el => {
             const href = (el.getAttribute("href") || "").trim();
-            if (href && !/^https?:$/i.test(new URL(href, document.baseURI).protocol))
+            // Some modal launchers are button-styled anchors with an inert href.
+            const vin = el.dataset.vin || "";
+            const trackedDialog = el.dataset.elementtype === "FormButton" &&
+                el.dataset.doSlideout === "lead-form" &&
+                /^[A-HJ-NPR-Z0-9]{17}$/i.test(vin) &&
+                location.pathname.toUpperCase().includes(vin.toUpperCase()) &&
+                /^TrackGeneralCTA\(this\);?$/.test((el.getAttribute("onclick") || "").trim());
+            const launcher = /^javascript:\s*void\(0\);?$/i.test(href) &&
+                el.matches('a') && !el.closest('form') && (!el.hasAttribute('onclick') || trackedDialog) &&
+                (el.matches('[aria-haspopup=dialog], [role=button]') ||
+                 /(?:^|[-_ ])(?:btn|button)(?:$|[-_ ])/i.test(el.className));
+            if (href && !launcher && !/^https?:$/i.test(new URL(href, document.baseURI).protocol))
                 return "non-web link";
+            if (el.matches("a[href]") && /^contact (?:the )?dealer$/i.test(el.innerText.trim())) {
+                const destination = new URL(href, document.baseURI);
+                if (!destination.search && !destination.hash &&
+                    /\/contact[-_]?us\/?$/i.test(destination.pathname)) return "general contact link";
+            }
             if (el.closest("footer, [role=contentinfo]")) return "footer";
             if (el.matches(":disabled") || el.closest('[aria-disabled=true], [inert]'))
                 return "disabled";
@@ -91,12 +107,42 @@ def _visible_text_candidates(page: Page) -> list[tuple[str, Locator]]:
     return sorted(results, key=priority)
 
 
-def discover_inquiry_controls(
-    page: Page,
+def _control_label(control: Locator) -> str:
+    """Use the same name at discovery and immediately before clicking."""
+    return control.evaluate("""el => {
+        const text = el.getAttribute("aria-label") || el.innerText.trim();
+        if (text) return text.trim();
+        if (el.matches('input[type="button"]')) return el.value.trim();
+        const images = el.querySelectorAll('img[alt]');
+        return images.length === 1 ? images[0].alt.trim() : "";
+    }""", timeout=1500)
+
+
+def _vehicle_price_dialog(control: Locator) -> bool:
+    """An ambiguous savings label needs a same-vehicle pricing form."""
+    return control.evaluate(r"""el => {
+        if (!el.matches('a[href][target="dialog"],button[type=button][href][target="dialog"]') || el.closest('form,nav,footer') ||
+            el.hasAttribute('onclick')) return false;
+        const url = new URL(el.getAttribute('href'), document.baseURI);
+        const id = url.searchParams.get('vehicleId');
+        return url.origin === location.origin && !url.username && !url.password &&
+            /\/e-?price-form\.html?$/i.test(url.pathname) &&
+            /^[a-f0-9]{32}$/i.test(id || '') &&
+            location.pathname.toLowerCase().endsWith('-' + id.toLowerCase() + '.htm') &&
+            url.searchParams.getAll('vehicleId').length === 1 &&
+            url.searchParams.getAll('itemId').every(value => value === id) &&
+            [...url.searchParams.keys()].every(key => ['vehicleId','itemId'].includes(key));
+    }""", timeout=1500)
+
+
+SAVINGS_LABEL = re.compile(r"^(?:unlock (?:additional |more )?savings|get your (?:[\w-]+ ){1,3}price)!?$", re.I)
+
+
+def _controls_in_document(
+    page,
 ) -> list[tuple[str, Locator]]:
     """Find visible vehicle inquiry controls."""
 
-    logger.info("Discovering inquiry controls")
 
     candidates = []
 
@@ -123,11 +169,9 @@ def discover_inquiry_controls(
                     if _blocked_reason(control):
                         continue
 
-                    label = (
-                        control.get_attribute("aria-label")
-                        or control.inner_text()
-                        or pattern
-                    ).strip()
+                    label = _control_label(control)
+                    if not expression.fullmatch(label):
+                        continue
 
                     if pattern == BRANDED_PRICE:
                         if candidates and any(
@@ -146,6 +190,40 @@ def discover_inquiry_controls(
 
     if not candidates:
         candidates = _visible_text_candidates(page)
+    if not candidates:
+        for control in page.locator('[href][target="dialog"]:visible').filter(has_text=SAVINGS_LABEL).all():
+            try:
+                label = _control_label(control)
+                if SAVINGS_LABEL.fullmatch(label) and _vehicle_price_dialog(control) and not _blocked_reason(control):
+                    candidates.append((label, control))
+            except PlaywrightError:
+                continue
+
+    return candidates
+
+
+def discover_inquiry_controls(page: Page) -> list[tuple[str, Locator]]:
+    """Look inside visible same-origin frames only if the page has no controls."""
+    candidates = _controls_in_document(page)
+    if not candidates:
+        origin = urlsplit(page.url)
+        for frame in page.frames:
+            if frame == page.main_frame or frame.is_detached():
+                continue
+            dest = urlsplit(frame.url)
+            if (dest.scheme, dest.netloc) != (origin.scheme, origin.netloc):
+                continue
+            try:
+                owner = frame.frame_element()
+                if not owner.is_visible() or owner.evaluate(
+                    "el => !!el.closest('footer, nav, [aria-hidden=true], [inert]')"
+                ):
+                    continue
+                candidates = _controls_in_document(frame)
+                if candidates:
+                    break
+            except PlaywrightError:
+                continue
 
     logger.info(
         "Inquiry controls discovered: %d",
@@ -173,6 +251,8 @@ def inspect_form_fields(page: Page) -> list[dict]:
     for frame_index, frame in enumerate(page.frames):
 
         try:
+            if frame != page.main_frame and not frame.frame_element().is_visible():
+                continue
             forms = frame.evaluate(
                 r"""
                 () => {
@@ -188,6 +268,22 @@ def inspect_form_fields(page: Page) -> list[dict]:
                             style.visibility !== "hidden"
                         );
                     };
+
+                    // A nonzero layout box may be entirely clipped by a wrapper.
+                    // Don't confuse clipping with fields below the fold or in scrollable dialogs.
+                    function fullyClipped(field) {
+                        const box = field.getBoundingClientRect();
+                        for (let parent = field.parentElement; parent && parent !== document.body;
+                             parent = parent.parentElement) {
+                            const style = getComputedStyle(parent);
+                            const clip = parent.getBoundingClientRect();
+                            if (["hidden", "clip"].includes(style.overflowX) &&
+                                (box.right <= clip.left || box.left >= clip.right)) return true;
+                            if (["hidden", "clip"].includes(style.overflowY) &&
+                                (box.bottom <= clip.top || box.top >= clip.bottom)) return true;
+                        }
+                        return false;
+                    }
 
                     const roots = [document];
                     for (const root of roots) {
@@ -220,6 +316,48 @@ def inspect_form_fields(page: Page) -> list[dict]:
                         ].includes(type);
                     });
 
+                    function emailPreference(field) {
+                        if (field.type !== 'radio' || !field.name || !field.id) return false;
+                        const group = field.closest('fieldset, .gfield, [role=radiogroup]');
+                        if (!group || !field.form) return false;
+                        const heading = group.querySelector(':scope > legend, :scope > .gfield_label');
+                        if (!heading) return false;
+                        const clean = text => text.toLowerCase().replace(/\s+/g, '');
+                        const title = clean(heading.innerText)
+                            .replace(/oneof(?:these)?radio(?:inputs|buttons)(?:is|are)required,?notboth\.?$/, '')
+                            .replace(/[*:]+$/, '');
+                        if (!['preferredmethodofcontact','preferredcontactmethod'].includes(title)) return false;
+                        const options = Array.from(field.form.elements).filter(el => el.name === field.name);
+                        if (options.length !== 2 || group.querySelectorAll('input').length !== 2 ||
+                            !options.every(el => group.contains(el) && el.type === 'radio' && el.id &&
+                                visible(el) && !el.matches(':disabled') && el.labels.length === 1 &&
+                                clean(el.labels[0].innerText) === el.value.toLowerCase() &&
+                                (!el.ariaLabel || clean(el.ariaLabel) === el.value.toLowerCase()) &&
+                                !el.hasAttribute('aria-describedby'))) return false;
+                        const values = options.map(el => el.value.toLowerCase()).join('');
+                        if (!['emailphone','phoneemail'].includes(values)) return false;
+                        // Exclude groups containing any additional consent or marketing copy.
+                        const rest = clean(group.innerText).replace(clean(heading.innerText), '');
+                        return rest === values;
+                    }
+
+                    // Some contact dialogs use a section and a JS button.
+                    // Never treat the whole page as a submission container.
+                    function contactSection(field) {
+                        if (field.closest("header,nav,footer,[role=contentinfo]")) return null;
+                        for (let node = field.closest("section"); node;
+                             node = node.parentElement?.closest("section")) {
+                            if (node.querySelector("form, input[type=password], input[type=file]")) break;
+                            const buttons = [...node.querySelectorAll("button")].filter(visible);
+                            if (buttons.length !== 1 || buttons[0].type !== "button" ||
+                                !/^(submit|send (?:message|inquiry))$/i.test(buttons[0].innerText.trim())) continue;
+                            if (node.querySelector('input[type=email]') &&
+                                node.querySelectorAll('input:not([type=hidden])').length >= 3)
+                                return node;
+                        }
+                        return null;
+                    }
+
                     const groups = new Map();
 
                     for (const field of fields) {
@@ -229,11 +367,7 @@ def inspect_form_fields(page: Page) -> list[dict]:
                             field.closest(
                                 '[role="dialog"], dialog, [aria-modal="true"]'
                             ) ||
-                            field.getRootNode().host?.shadowRoot || document.body;
-
-                        if (!groups.has(container)) {
-                            groups.set(container, []);
-                        }
+                            contactSection(field) || field.getRootNode().host?.shadowRoot || document.body;
 
                         const labels = field.labels
                             ? Array.from(field.labels).map(
@@ -285,7 +419,23 @@ def inspect_form_fields(page: Page) -> list[dict]:
                             }
                         }
 
+                        if (field.type === "text" && !requiredBy.length &&
+                            !labels.some(Boolean) && !labelledBy && !field.placeholder &&
+                            !field.getAttribute("aria-label") && !field.autocomplete &&
+                            fullyClipped(field)) continue;
+
+                        // A page-wide form can enclose the header search widget.
+                        // Its ARIA wrapper belongs to the nested search form.
+                        if (!requiredBy.length && field.matches('div[role=combobox]') &&
+                            field.closest('header, nav, [role=banner]') &&
+                            field.querySelector('form[role=search]')) continue;
+
+                        if (!groups.has(container)) {
+                            groups.set(container, []);
+                        }
+
                         groups.get(container).push({
+                            ...(emailPreference(field) ? {contact_choice: field.value.toLowerCase()} : {}),
                             tag: field.tagName.toLowerCase(),
                             type: field.type || "",
                             name: field.getAttribute("name") || "",
@@ -349,7 +499,9 @@ def inspect_form_fields(page: Page) -> list[dict]:
                                 }))
                                 .slice(0, 20);
 
-                            const heading = container.querySelector(
+                            const headingRoot = container.tagName === "SECTION"
+                                ? container.parentElement || container : container;
+                            const heading = headingRoot.querySelector(
                                 'h1, h2, h3, [role="heading"]'
                             );
 
@@ -429,7 +581,16 @@ def _dismiss_reward(page: Page, forms: list[dict]) -> None:
                     "el => !!el.closest('a, [role=link]')", timeout=800
                 ):
                     continue
-                button.click(timeout=1800)
+                try:
+                    button.click(timeout=2500)
+                except PlaywrightTimeoutError:
+                    # Custom close controls may only be keyboard-accessible.
+                    if not button.evaluate("""el => el.matches('div[role=button][tabindex="0"]')
+                            && /^(close|dismiss)$/i.test(el.getAttribute('aria-label') || '')
+                            && !el.closest('a, [role=link], [inert], [aria-disabled=true]')""", timeout=800):
+                        continue
+                    button.press("Enter", timeout=1200)
+                button.wait_for(state="hidden", timeout=1500)
                 logger.info("Closed promotional frame using its close control")
                 return
         except PlaywrightError:
@@ -875,41 +1036,71 @@ def _inventory_interest(page: Page, inventory_url: str, vin: str):
         if not response or not response.ok or page.url != inventory_url:
             return None
         dismiss_cookie_notice(page)
-        selector = f'[data-vehicle*="{vin}" i], [data-vin="{vin}" i]'
-        buttons = page.locator(selector).locator('div[role="button"]:visible, button[type="button"]:visible').filter(
+        buttons = page.locator('div[role="button"]:visible, button[type="button"]:visible').filter(
             has_text=re.compile(r"^\s*i['’]m\s+interested\s*$", re.I)
         )
         buttons.first.wait_for(state="visible", timeout=6500)
-        if buttons.count() != 1:
+        if not buttons.count():
             return None
-        control = buttons.first
         check = r"""
             (el, vin) => {
                 if (el.closest('a,form,footer,nav,[inert],[aria-disabled=true]') || el.hasAttribute('href')) return false;
                 if (!/^i['’]m\s+interested$/i.test(el.innerText.trim())) return false;
                 const label = (el.getAttribute('aria-label') || '').trim();
                 if (label && !/^i['’]m interested(?:\s*[-–—]\s*new 20\d\d .+)?$/i.test(label)) return false;
-                const card = el.closest('[data-vehicle],[data-vin]');
-                if (!card || /\b(?:used|pre[- ]?owned|cpo|sale pending|sold out)\b/i.test(card.innerText)) return false;
-                const ids = new Set(card.innerText.toUpperCase().match(/\b[A-HJ-NPR-Z0-9]{17}\b/g) || []);
-                const raw = card.getAttribute('data-vehicle');
-                if (raw) {
-                    try { ids.add(String(JSON.parse(raw).vin).toUpperCase()); }
-                    catch { return false; }
+                const vinPattern = /\b[A-HJ-NPR-Z0-9]{17}\b/g;
+                let card = el;
+                for (let depth = 0; depth < 12 && card && card !== document.body; depth++) {
+                    card = card.parentElement;
+                    if (!card) break;
+                    const text = (card.innerText || '').toUpperCase();
+                    if (text.length < 20 || text.length > 4000) continue;
+                    const ids = new Set(text.match(vinPattern) || []);
+                    const raw = card.getAttribute('data-vehicle');
+                    if (raw) {
+                        try { ids.add(String(JSON.parse(raw).vin || '').toUpperCase()); }
+                        catch {}
+                    }
+                    if (card.dataset.vin) ids.add(card.dataset.vin.trim().toUpperCase());
+                    if (ids.size > 1) continue;
+                    if (!ids.has(vin)) continue;
+                    if (/\b(?:used|pre[- ]?owned|cpo|sale pending|sold out)\b/i.test(card.innerText)) return false;
+                    el._verifiedInventoryCard = card;
+                    return true;
                 }
-                if (card.dataset.vin) ids.add(card.dataset.vin.trim().toUpperCase());
-                return ids.size === 1 && ids.has(vin);
+                return false;
             }
         """
-        if _blocked_reason(control) or not control.evaluate(check, vin):
+        matches = []
+        for index in range(buttons.count()):
+            control = buttons.nth(index)
+            if control.is_visible() and not _blocked_reason(control) and control.evaluate(check, vin):
+                matches.append(control)
+        if len(matches) != 1:
             return None
+        control = matches[0]
         options = _click_options(control)
         control.click(trial=True, timeout=FORM_CLICK_TIMEOUT, **options)
         if any(score_inquiry_form(f) >= 55 for f in inspect_form_fields(page)):
             return None
         if page.url != inventory_url or _blocked_reason(control) or not control.evaluate(check, vin):
             return None
-        card_text = control.evaluate("el => el.closest('[data-vehicle],[data-vin]').innerText")
+        card_text = control.evaluate(r"""(el, vin) => {
+            let card = el;
+            for (let depth = 0; depth < 12 && card && card !== document.body; depth++) {
+                card = card.parentElement;
+                if (!card) break;
+                const ids = new Set((card.innerText.toUpperCase().match(/\b[A-HJ-NPR-Z0-9]{17}\b/g) || []));
+                const raw = card.getAttribute('data-vehicle');
+                if (raw) {
+                    try { ids.add(String(JSON.parse(raw).vin || '').toUpperCase()); }
+                    catch {}
+                }
+                if (card.dataset.vin) ids.add(card.dataset.vin.trim().toUpperCase());
+                if (ids.size === 1 && ids.has(vin)) return card.innerText;
+            }
+            return "";
+        }""", vin)
         if classify_vehicle_availability(card_text) == UNAVAILABLE:
             return None
         logger.info("Selected inquiry control: I'm Interested (inventory card)")
@@ -987,6 +1178,18 @@ def discover_inquiry_form(
             break
 
         page.wait_for_timeout(500)
+        # A widget may render the form directly, without a launcher.
+        late = inspect_form_fields(page)
+        for form in late:
+            form["score"] = score_inquiry_form(form)
+        best = max(late, key=lambda item: item["score"], default=None)
+        if best and best["score"] >= 55:
+            ready = _recheck_required_flags(page, best)
+            if ready:
+                logger.info("Delayed inquiry form detected")
+                display_form_diagnostics(ready)
+                save_form_screenshot(page, "delayed_inquiry_form")
+                return page, ready
 
     if not candidates:
 
@@ -1045,8 +1248,10 @@ def discover_inquiry_form(
             )
 
             # The page can re-render while the screenshot is taken.
-            current = control.get_attribute("aria-label", timeout=1500) or control.inner_text(timeout=1500)
+            current = _control_label(control)
             if (" ".join(current.split()).casefold() != " ".join(label.split()).casefold()
+                    or (SAVINGS_LABEL.fullmatch(label) and not matches_dealer_price(label, page.url)
+                        and not re.fullmatch(INQUIRY_SOURCE, label, re.I) and not _vehicle_price_dialog(control))
                     or _blocked_reason(control)):
                 logger.warning("Inquiry control changed before click, skipping")
                 continue

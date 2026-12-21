@@ -291,3 +291,26 @@ def analyze_homepage(page: Page) -> list[dict]:
     logger.info("Homepage analysis completed")
 
     return links
+
+
+def access_denied(page: Page) -> bool:
+    """Some hosts return a denial document with HTTP 200."""
+    # Resolve the body again if a client-side redirect replaces the document.
+    text = page.locator("body").inner_text(timeout=CONTENT_TIMEOUT).strip()
+    return bool(
+        re.match(r"access denied\b", text, re.I)
+        and re.search(r"permission|reference #|not authorized", text, re.I)
+        and not page.locator("nav a[href]").count()
+    )
+
+def parked_domain(page: Page, homepage: str) -> bool:
+    """Use the requested host and explicit sale text, never provider-specific URLs."""
+    host = (urlparse(homepage).hostname or "").removeprefix("www.")
+    if not host:
+        return False
+    text = page.title() + " " + page.locator("body").inner_text(timeout=CONTENT_TIMEOUT)[:800]
+    normalized = " ".join(text.split())
+    return bool(re.search(
+        rf"(?<![\w.-])(?:www\.)?{re.escape(host)}\s+(?:is (?:listed )?for sale|"
+        r"is available for purchase|may be for sale)\b", normalized, re.I
+    ))

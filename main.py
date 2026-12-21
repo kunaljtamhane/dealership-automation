@@ -1,15 +1,18 @@
 import argparse
+import re
+import json
 from datetime import datetime
-from urllib.parse import urlparse
+from urllib.parse import urldefrag, urlparse
 
 from playwright.sync_api import (
     Error as PlaywrightError,
     TimeoutError as PlaywrightTimeoutError,
 )
 
-from src.browser import create_browser
-from src.config import SCREENSHOTS_DIR
-from src.homepage import analyze_homepage
+from src.browser import create_browser, open_document
+from src.submission import submit_inquiry, submission_precheck
+from src.config import MAX_VEHICLE_ATTEMPTS, SCREENSHOTS_DIR
+from src.homepage import access_denied, analyze_homepage, parked_domain
 from utils.logger import setup_logger
 
 from src.inventory import (
@@ -24,7 +27,8 @@ from src.vehicle import (
     inspect_cookie_controls,
 )
 
-from src.vehicle_navigation import navigate_to_vehicle
+from src.vehicle_navigation import navigate_to_vehicle, restore_inventory, inspect_vehicle_details
+from src.vehicle_verification import extract_destination_vins, extract_vins
 from src.detail_discovery import discover_from_detail_links
 
 from src.forms import discover_inquiry_form
@@ -98,7 +102,12 @@ def parse_arguments() -> argparse.Namespace:
         action="store_true",
         help="Run without displaying the browser",
     )
-    parser.add_argument(
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument(
+        "--submit", action="store_true",
+        help="Send one Test Lead inquiry on an authorized dealership site",
+    )
+    modes.add_argument(
         "--preview-fill",
         action="store_true",
         help="Populate and validate an offline copy of the inquiry form",
@@ -175,13 +184,88 @@ def report_preview(mapping: dict, result: dict) -> int:
     return 0
 
 
+def verified_inquiry_redirect(page, original, inventory_url, vin):
+    """Reverify a same-tab handoff to a VIN-specific dealer dialog."""
+    current = page.url
+    source, target = urlparse(original), urlparse(current)
+    domain = (source.hostname or "").removeprefix("www.")
+    if (not domain or target.scheme != "https" or target.username is not None
+            or target.port not in (None, 443)
+            or not (target.hostname == domain or (target.hostname or "").endswith("." + domain))
+            or extract_destination_vins(current) != {vin.upper()}):
+        return False
+    evidence = inspect_vehicle_details(page, vin)
+    if (not evidence["vehicle_dialog"] or evidence["primary_vins"] != [vin.upper()]
+            or evidence["used_vehicle"] or evidence["listing_page"]):
+        return False
+    # The dialog has no specifications. Check the underlying detail view
+    # independently for the same VIN, a model year and a vehicle price.
+    body = page.locator("body").inner_text(timeout=2000)[:3500]
+    return bool(current != inventory_url and page.url == current
+                and extract_vins(body) == {vin.upper()}
+                and re.search(r"\b20[23]\d\s+[A-Za-z]", body)
+                and re.search(r"\b(?:MSRP|SRP|total price)\b[^\d]{0,15}\$\s*\d", body, re.I))
+
+
+def find_vehicle_inquiry(page, inventory_url, vehicles, vehicle_result, record, *, allow_card=False):
+    """Check distinct verified listings only while no form has been found."""
+    visited = set()
+    for attempt in range(MAX_VEHICLE_ATTEMPTS):
+        vehicle_page, selected = vehicle_result
+        vin = selected["vin"]
+        if vin.upper() in visited:
+            return None
+        visited.add(vin.upper())
+        record.update(stage="inquiry", vin=vin, inventory=inventory_url, vehicle=vehicle_page.url)
+        logger.info("Selected vehicle VIN: %s", vin)
+        logger.info("Vehicle details URL: %s", vehicle_page.url)
+        logger.info("Vehicle navigation completed successfully")
+        options = dict(inventory_url=inventory_url, vehicle=selected) if allow_card else {}
+        inquiry = discover_inquiry_form(vehicle_page, **options)
+        if inquiry:
+            if not allow_card:
+                original = record["vehicle"]
+                target = inquiry[0].url
+                changed = urldefrag(target).url != urldefrag(original).url
+                if inquiry[0] != vehicle_page or (changed and not verified_inquiry_redirect(
+                        vehicle_page, original, inventory_url, vin)):
+                    record.update(status="BLOCKED", reason="Inquiry left verified details page")
+                    logger.warning(record["reason"])
+                    return None
+                if changed:
+                    record.update(original_vehicle=original, vehicle=target)
+                    logger.info("Verified same-VIN inquiry redirect")
+            return inquiry
+
+        remaining = [v for v in vehicles if v.get("vin") and v["vin"].upper() not in visited]
+        if (attempt + 1 >= MAX_VEHICLE_ATTEMPTS or not remaining or
+                vehicle_page.is_closed() or vehicle_page.url != record["vehicle"]):
+            return None
+        if access_denied(vehicle_page) or vehicle_page.locator(
+            'iframe[src*="captcha" i]:visible, .g-recaptcha:visible, .h-captcha:visible, '
+            '[class*="turnstile" i]:visible, [role=dialog]:visible, dialog[open]:visible'
+        ).count():
+            return None
+        logger.info("No inquiry found. Trying another listing from the verified inventory")
+        if not restore_inventory(page, inventory_url, remaining[0]["vin"]) or page.url != inventory_url:
+            return None
+        vehicle_result = navigate_to_vehicle(page, remaining)
+        if not vehicle_result:
+            return None
+    return None
+
+
 def run(
     url: str,
     headless: bool = False,
     preview_fill: bool = False,
+    submit: bool = False,
 ) -> int:
     """Execute the initial browser navigation workflow."""
 
+    if preview_fill and submit:
+        raise ValueError("Preview and submission are mutually exclusive")
+    record = dict(homepage=url, stage="homepage", status="NOT_ATTEMPTED", reason="")
     logger.info("Starting dealership automation")
     logger.info("Target URL: %s", url)
 
@@ -190,10 +274,7 @@ def run(
 
             logger.info("Browser launched successfully")
 
-            response = page.goto(
-                url,
-                wait_until="domcontentloaded",
-            )
+            response = open_document(page, url)
 
             if response is None:
                 logger.error("No HTTP response received")
@@ -207,20 +288,36 @@ def run(
                 )
                 return 1
 
+            if access_denied(page):
+                record["reason"] = "Homepage displayed an access denial"
+                logger.error(record["reason"])
+                return 1
+
             logger.info("Homepage loaded successfully")
             logger.info("Page title: %s", page.title())
             logger.info("Final URL: %s", page.url)
 
             # Phase 2: Homepage analysis
             links = analyze_homepage(page)
+            if not links and access_denied(page):
+                record["reason"] = "Homepage displayed an access denial"
+                logger.error(record["reason"])
+                return 1
 
             logger.info(
                 "Homepage analysis returned %d unique links",
                 len(links),
             )
 
+            record["stage"] = "inventory"
             # Phase 3: Inventory discovery
             candidates = rank_inventory_links(links)
+
+            if not candidates and parked_domain(page, url):
+                record["stage"] = "homepage"
+                record["reason"] = "Homepage domain is for sale"
+                logger.error(record["reason"])
+                return 1
 
             display_inventory_candidates(candidates)
 
@@ -230,7 +327,7 @@ def run(
             )
 
             timestamp = datetime.now().strftime(
-                "%Y%m%d_%H%M%S"
+                "%Y%m%d_%H%M%S_%f"
             )
 
             screenshot_path = (
@@ -264,6 +361,7 @@ def run(
                 "Inventory navigation completed successfully"
             )
 
+            record["stage"] = "vehicle"
             # Phase 4.1: Individual vehicle discovery
             inventory_url = page.url
             vehicles = discover_vehicle_cards(page)
@@ -286,25 +384,9 @@ def run(
                 )
                 return 1
 
-            vehicle_page, selected_vehicle = vehicle_result
-
-            logger.info(
-                "Selected vehicle VIN: %s",
-                selected_vehicle["vin"],
-            )
-
-            logger.info(
-                "Vehicle details URL: %s",
-                vehicle_page.url,
-            )
-
-            logger.info(
-                "Vehicle navigation completed successfully"
-            )
-
-            # Phase 5: Inquiry form discovery
-            inquiry_result = discover_inquiry_form(
-                vehicle_page, inventory_url=inventory_url, vehicle=selected_vehicle
+            inquiry_result = find_vehicle_inquiry(
+                page, inventory_url, vehicles, vehicle_result, record,
+                allow_card=not submit,
             )
 
             if inquiry_result is None:
@@ -348,8 +430,17 @@ def run(
                 "Field mapping completed successfully"
             )
 
+            if submit:
+                record["stage"] = "form"
+                if urldefrag(inquiry_page.url).url != urldefrag(record["vehicle"]).url:
+                    record.update(status="BLOCKED", reason="Inquiry left verified details page")
+                    return 1
+                return submit_inquiry(inquiry_page, inquiry_form, mapping, record)
+
             # Phase 6.3: Offline filling and validation
             if preview_fill:
+                logger.info("Submission precheck: %s", submission_precheck(
+                    inquiry_page, inquiry_form, mapping, record))
                 result = preview_form_filling(inquiry_page, inquiry_form)
                 return report_preview(mapping, result)
 
@@ -374,6 +465,10 @@ def run(
         return 1
 
     finally:
+        if submit:
+            if not record["reason"]:
+                record["reason"] = f'Unable to complete {record["stage"]} stage'
+            print("RESULT " + json.dumps(record), flush=True)
         logger.info("Automation finished")
 
 
@@ -384,6 +479,7 @@ def main() -> int:
         url=args.url,
         headless=args.headless,
         preview_fill=args.preview_fill,
+        submit=args.submit,
     )
 
 

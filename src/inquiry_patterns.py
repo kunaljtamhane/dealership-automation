@@ -31,6 +31,7 @@ INQUIRY_PATTERNS = [
     r"get a quote",
     r"make an inquiry",
     r"send an inquiry",
+    r"request lower price",
 ]
 
 INQUIRY_SOURCE = (

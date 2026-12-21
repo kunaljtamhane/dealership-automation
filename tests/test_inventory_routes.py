@@ -50,6 +50,21 @@ def test_reject_invalid_links(page, url):
     assert not extra_details(page)
 
 
+@pytest.mark.parametrize("make", ["honda", "example"])
+def test_listings_detail_link_with_embedded_vin(page, make):
+    vin = "2HGFE2F22VH500519"
+    href = f"/listings/new-2027-{make}-civic-sedan-lx-{vin}-h500519/"
+    page.set_content(
+        f'<main><a class="ghost-link" href="{href}">'
+        f'Go to 2027 {make} Civic Sedan FWD LX page</a></main>'
+    )
+    from src.detail_discovery import detail_candidates
+    candidates = detail_candidates(page)
+    assert len(candidates) == 1
+    assert candidates[0]["year"] == "2027"
+    assert candidates[0]["url"].endswith(href)
+
+
 @pytest.mark.parametrize("model", ['GLA', 'GLC'])
 def test_hyphenated_make_requires_model(page, model):
     page.set_content(f'<h1>2026 Mercedes-Benz {model}</h1> VIN: W1N4N4HB7TJ900207 Exterior Color Blue Transmission Automatic')
@@ -119,3 +134,17 @@ def test_wholesale_model_mismatch(page):
     page.set_content('<h1>New 2026 Mercedes-Benz GLC 250</h1>VIN: W1N4N4HB7TJ900207 Exterior Color Blue Transmission Automatic')
     item = dict(url=ROOT+WHOLESALE, year='2026', stock_number='')
     assert verified_identity(item, inspect_vehicle_details(page, '__NO_CARD_VIN__'), BASE, ROOT+WHOLESALE) is None
+
+
+@pytest.mark.parametrize("count,model,path,accepted", [
+    ("23", "Brand Model X", "brand/model-x", True),
+    ("0", "Brand Model X", "brand/model-x", False),
+    ("12", "Brand Model X", "brand/model-y", False),
+    ("12", "Brand Model X", "brand/model-x?condition=used", False),
+])
+def test_priced_model_with_availability_badge(page, count, model, path, accepted):
+    from src.inventory_routes import grouped_links
+    page.set_content(f"""<a href="{BASE}/{path}">
+        <div>{count}</div><h2>Available</h2><div>{model}</div>
+        <div>Starting at$32,260</div>Disclosure</a>""")
+    assert [link["href"] for link in grouped_links(page)] == ([BASE + "/" + path] if accepted else [])

@@ -7,6 +7,7 @@ from src.forms import inspect_form_fields
 from src.form_filling import (
     fill_inquiry_form,
     normalize_value,
+    populate_field,
 )
 
 
@@ -42,6 +43,17 @@ def test_phone_normalization():
         "phone",
         "(312) 555-0142",
     ) == "3125550142"
+
+
+def test_phone_population_matches_site_pattern(page):
+    page.set_content(
+        '<form><input id="phone" type="tel" '
+        'pattern="\\(\\d{3}\\) \\d{3}-\\d{4}" required></form>'
+    )
+    field = dict(tag="input", type="tel", id="phone", name="", placeholder="")
+    locator = page.locator("input")
+    assert populate_field(locator, "phone", "(312) 555-0142")
+    assert locator.input_value() == "(312) 555-0142"
 
 
 def test_email_normalization():

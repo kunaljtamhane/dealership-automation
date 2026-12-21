@@ -16,7 +16,13 @@ from src.vehicle_navigation import (
 from src.vehicle_verification import extract_destination_vins, verify_vehicle_details
 
 logger = logging.getLogger("dealership_automation")
-DETAIL = re.compile(r"^/(?:new|new-inventory|wholesale-new)/[^/]+/(20[2-3]\d)[-+_ ].+\.html?$", re.I)
+DETAIL = re.compile(
+    r"^(?:"
+    r"/(?:new|new-inventory|wholesale-new)/[^/]+/(20[2-3]\d)[-+_ ].+\.html?$"
+    r"|/listings/new-(20[2-3]\d)-[a-z0-9]+-[^/]+-[a-hj-npr-z0-9]{17}-[^/]+/?$"
+    r")",
+    re.I,
+)
 EXCLUDED = re.compile(
     r"\b(?:used|pre[- ]?owned|cpo|certified|compare|print|share|credit|finance|"
     r"test[- ]?drive|window[- ]?sticker|carfax|autocheck|trade[- ]?in)\b", re.I
@@ -46,6 +52,7 @@ def detail_candidates(page: Page) -> list[dict]:
             continue
         path = unquote(parsed.path)
         match = DETAIL.fullmatch(path)
+        year = next((group for group in match.groups() if group), None) if match else None
         if path.lower().startswith("/wholesale-new/") and not re.search(
             r"-[a-f0-9]{32}\.html?$", path, re.I
         ):
@@ -59,7 +66,7 @@ def detail_candidates(page: Page) -> list[dict]:
             continue
         stock = re.search(r"\bstock\s*(?:number|no\.?|#|:)\s*[:#]?\s*([\w-]{4,})", text, re.I)
         candidates[path] = {
-            "url": link["url"], "text": text, "year": match[1],
+            "url": link["url"], "text": text, "year": year,
             "stock_number": stock[1] if stock else "",
             "discovery_source": "detail_page",
         }
@@ -86,14 +93,25 @@ def verified_identity(candidate, evidence, inventory_url, current_url):
     year = candidate["year"]
     if not evidence["vehicle_heading"] or not re.search(rf"\b{year}\b", heading):
         return None
-    # Require make and model from the detail slug, independent of the VIN.
-    slug = unquote(target.path).split("/")[-1]
-    words = re.findall(r"[a-z0-9]+", slug.casefold())
-    make = re.findall(r"[a-z0-9]+", unquote(target.path).split("/")[-2].casefold())
-    identity = words[1:len(make)+2]
-    if (not make or len(identity) != len(make)+1 or identity[:-1] != make
-            or not all(word in re.findall(r"[a-z0-9]+", heading) for word in identity)):
-        return None
+    if target.path.lower().startswith("/listings/new-"):
+        destination_vins = extract_destination_vins(candidate["url"])
+        if destination_vins != {vin}:
+            return None
+        # Compare the make and model before the VIN, excluding stock and trim.
+        slug = unquote(target.path).casefold().split("-" + vin.lower() + "-", 1)[0]
+        identity = re.findall(r"[a-z0-9]+", slug)[3:5]
+        heading_words = re.findall(r"[a-z0-9]+", heading)
+        if len(identity) != 2 or not all(word in heading_words for word in identity):
+            return None
+    else:
+        # Require make and model from the detail slug, independent of the VIN.
+        slug = unquote(target.path).split("/")[-1]
+        words = re.findall(r"[a-z0-9]+", slug.casefold())
+        make = re.findall(r"[a-z0-9]+", unquote(target.path).split("/")[-2].casefold())
+        identity = words[1:len(make)+2]
+        if (not make or len(identity) != len(make)+1 or identity[:-1] != make
+                or not all(word in re.findall(r"[a-z0-9]+", heading) for word in identity)):
+            return None
     stock = candidate["stock_number"]
     if stock and not re.search(rf"\bstock\s*(?:number|no\.?|#|:)?\s*[:#]?\s*{re.escape(stock)}\b",
                                evidence["availability_text"], re.I):
